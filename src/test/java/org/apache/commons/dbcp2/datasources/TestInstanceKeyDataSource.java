@@ -36,6 +36,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Properties;
 
+import javax.naming.NamingException;
 import javax.sql.ConnectionPoolDataSource;
 
 import org.apache.commons.dbcp2.cpdsadapter.DriverAdapterCPDS;
@@ -136,6 +137,39 @@ public class TestInstanceKeyDataSource {
             assertThrows(SQLException.class, () -> dataSource.getConnection(USER, oldPassword));
             try (final Connection connection = dataSource.getConnection(USER, newPassword)) {
                 assertFalse(connection.isClosed());
+            }
+        }
+    }
+
+    @Test
+    void testConnectionReturnedWhenPasswordVerificationLookupFails() throws SQLException {
+        final String differentPassword = "changed";
+        final NamingException namingFailure = new NamingException("Cannot look up the connection pool data source");
+        try (final SharedPoolDataSource dataSource = new SharedPoolDataSource() {
+
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected ConnectionPoolDataSource testCPDS(final String userName, final String userPassword) throws NamingException, SQLException {
+                if (differentPassword.equals(userPassword)) {
+                    throw namingFailure;
+                }
+                return super.testCPDS(userName, userPassword);
+            }
+        }) {
+            dataSource.setConnectionPoolDataSource(pcds);
+            dataSource.setMaxTotal(1);
+            dataSource.setDefaultBlockWhenExhausted(false);
+            try (final Connection connection = dataSource.getConnection(USER, PASS)) {
+                assertNotNull(connection);
+            }
+
+            final SQLException failure = assertThrows(SQLException.class, () -> dataSource.getConnection(USER, differentPassword));
+            assertSame(namingFailure, failure.getCause());
+            assertEquals(0, dataSource.getNumActive());
+            assertEquals(1, dataSource.getNumIdle());
+            try (final Connection connection = dataSource.getConnection(USER, PASS)) {
+                assertNotNull(connection);
             }
         }
     }

@@ -303,6 +303,7 @@ public abstract class InstanceKeyDataSource implements DataSource, Referenceable
                 throw new SQLException(
                         "Given password did not match password used to create the PooledConnection.", ex);
             } catch (final javax.naming.NamingException ne) {
+                closeDueToException(info);
                 throw new SQLException("NamingException encountered connecting to database", ne);
             }
             /*
