@@ -18,6 +18,7 @@
 package org.apache.commons.dbcp2.managed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.lang.reflect.Field;
@@ -42,6 +43,7 @@ import org.apache.commons.dbcp2.PoolableConnection;
 import org.apache.commons.dbcp2.PoolableConnectionFactory;
 import org.apache.commons.dbcp2.PoolingDataSource;
 import org.apache.commons.dbcp2.TesterDriver;
+import org.apache.commons.dbcp2.transaction.TransactionAdapter;
 import org.apache.commons.pool2.impl.GenericObjectPool;
 import org.apache.geronimo.transaction.manager.TransactionManagerImpl;
 import org.junit.jupiter.api.AfterEach;
@@ -190,6 +192,29 @@ public class TestManagedConnection {
     public void tearDown()
         throws Exception {
         pool.close();
+    }
+
+    @Test
+    void testConnectionInvalidatedWhenListenerRegistrationFails() {
+        final SystemException registrationFailure = new SystemException("Cannot register transaction synchronization");
+        final Transaction transaction = new TransactionAdapter() {
+            @Override
+            public void registerSynchronization(final Synchronization synchronization) throws SystemException {
+                throw registrationFailure;
+            }
+        };
+        final TransactionRegistry registry = new TransactionRegistry(transactionManager) {
+            @Override
+            public TransactionContext getActiveTransactionContext() {
+                return new TransactionContext(this, transaction);
+            }
+        };
+
+        final SQLException failure = assertThrows(SQLException.class, () -> new ManagedConnection<>(pool, registry, true));
+        assertSame(registrationFailure, failure.getCause());
+        assertEquals(1, pool.getBorrowedCount());
+        assertEquals(0, pool.getNumActive());
+        assertEquals(1, pool.getDestroyedCount());
     }
 
     @Test

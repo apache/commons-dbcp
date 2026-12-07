@@ -314,20 +314,18 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
                     throw new SQLException("Unable to acquire a new connection from the pool", e);
                 }
             }
-            // if we have a transaction, out delegate becomes the shared delegate
+            // The delegate becomes the shared connection when there is a transaction.
             if (transactionContext != null) {
-                // add a listener to the transaction context
-                transactionContext.addTransactionContextListener(new CompletionListener());
-                // register our connection as the shared connection
                 try {
+                    transactionContext.addTransactionContextListener(new CompletionListener());
                     transactionContext.setSharedConnection(connection);
                 } catch (final SQLException e) {
-                    // transaction is hosed
                     transactionContext = null;
+                    setDelegate(null);
                     try {
                         pool.invalidateObject(connection);
                     } catch (final Exception ignored) {
-                        // we are try but no luck
+                        // Preserve the failure that prevented registration or enlistment.
                     }
                     throw e;
                 }
