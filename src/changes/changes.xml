@@ -97,7 +97,7 @@ The <action> type attribute can be add,update,fix,remove.
       <action type="add" dev="ggregory" due-to="Gary Gregory">Add PoolingDriver.Builder and PoolingDriver.builder() to configure delegate access when creating drivers, preserving the existing permissive default.</action>
       <action type="add" dev="ggregory" due-to="Gary Gregory">Initialize PoolingDriver.Builder delegate access from the org.apache.commons.dbcp2.PoolingDriver.accessToUnderlyingConnectionAllowed system property. Preserve the enabled default when the property is absent or unreadable, and allow explicit builder settings to override it.</action>
       <!-- UPDATE -->
-      <action type="update" dev="ggregory" due-to="Gary Gregory">Bump org.apache.commons:commons-parent from 93 to 107.</action>
+      <action type="update" dev="ggregory" due-to="Gary Gregory">Bump org.apache.commons:commons-parent from 93 to 108.</action>
       <action type="update" dev="ggregory" due-to="Gary Gregory">Bump org.apache.commons:commons-pool2 from 2.13.0 to 2.13.1.</action>
       <action type="update" dev="ggregory" due-to="Gary Gregory">Bump commons-logging:commons-logging from 1.3.5 to 1.4.0.</action>
       <action type="update" dev="ggregory" due-to="Gary Gregory, Dependabot">[test] Bump org.slf4j:slf4j-simple from 2.0.17 to 2.0.20 (#542, #546).</action>
