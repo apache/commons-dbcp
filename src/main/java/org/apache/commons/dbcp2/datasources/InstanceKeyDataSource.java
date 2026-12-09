@@ -266,13 +266,21 @@ public abstract class InstanceKeyDataSource implements DataSource, Referenceable
     }
 
     /**
-     * Gets a database connection using {@link #getPooledConnectionAndInfo(String, String)} with the provided user name and password. The password on the
-     * {@code PooledConnectionAndInfo} instance returned by {@code getPooledConnectionAndInfo} is compared to the {@code userPassword} parameter. Two null
-     * passwords are considered equal. If the comparison fails, a database connection using the supplied user name and password is attempted. If the connection
-     * attempt fails, an SQLException is thrown, indicating that the given password did not match the password used to create the pooled connection. If the
-     * connection attempt succeeds, this means that the database password has been changed. In this case, the {@code PooledConnectionAndInfo} instance retrieved
-     * with the old password is destroyed and the {@code getPooledConnectionAndInfo} is repeatedly invoked until a {@code PooledConnectionAndInfo} instance with
-     * the new password is returned.
+     * Gets a database connection using {@link #getPooledConnectionAndInfo(String, String)} with the provided user name and password.
+     *
+     * <p>
+     * The password on the {@code PooledConnectionAndInfo} instance returned by {@code getPooledConnectionAndInfo} is compared to the {@code userPassword}
+     * parameter. Two null passwords are considered equal. If the comparison fails, a connection using the supplied user name and password is attempted.
+     * If verification fails because of a database access or naming error, an attempt is made to return the borrowed connection to the pool, and an
+     * {@link SQLException} is thrown with the original failure as its cause. A naming error prevents password verification and does not establish whether the
+     * supplied password is valid.
+     * </p>
+     *
+     * <p>
+     * If the connection attempt succeeds, this means that the database password has been changed. In this case, the {@code PooledConnectionAndInfo} instance
+     * retrieved with the old password is destroyed and {@code getPooledConnectionAndInfo} is repeatedly invoked until a
+     * {@code PooledConnectionAndInfo} instance with the new password is returned.
+     * </p>
      */
     @Override
     public Connection getConnection(final String userName, final String userPassword) throws SQLException {

@@ -19,6 +19,7 @@ package org.apache.commons.dbcp2.datasources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -34,21 +35,44 @@ import java.io.PrintWriter;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.Hashtable;
 import java.util.Properties;
 
+import javax.naming.Context;
+import javax.naming.NameNotFoundException;
 import javax.naming.NamingException;
+import javax.naming.spi.InitialContextFactory;
 import javax.sql.ConnectionPoolDataSource;
 
 import org.apache.commons.dbcp2.cpdsadapter.DriverAdapterCPDS;
+import org.apache.naming.NamingContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  */
 public class TestInstanceKeyDataSource {
+
+    /**
+     * Supplies the naming context configured by each test without changing system properties.
+     */
+    public static final class TestContextFactory implements InitialContextFactory {
+
+        /**
+         * Gets the naming context supplied in the test environment.
+         *
+         * @param environment the environment containing the context under the {@code test.context} key.
+         * @return the test's naming context.
+         */
+        @Override
+        public Context getInitialContext(final Hashtable<?, ?> environment) {
+            return (Context) environment.get("test.context");
+        }
+    }
 
     private static final class ThrowOnSetupDefaultsDataSource extends SharedPoolDataSource {
 
@@ -138,6 +162,48 @@ public class TestInstanceKeyDataSource {
             try (final Connection connection = dataSource.getConnection(USER, newPassword)) {
                 assertFalse(connection.isClosed());
             }
+        }
+    }
+
+    /**
+     * Tests that repeated JNDI lookup failures during password verification return the borrowed connection in both pool implementations.
+     *
+     * @param shared whether to use a shared pool instead of a per-user pool.
+     * @throws Exception Thrown if configuring the naming context or obtaining or closing a connection fails.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testConnectionReturnedWhenPasswordVerificationJndiLookupFails(final boolean shared) throws Exception {
+        final Context context = new NamingContext(new Hashtable<>(), "passwordVerification");
+        try (final InstanceKeyDataSource dataSource = shared ? new SharedPoolDataSource() : new PerUserPoolDataSource()) {
+            context.bind("cpds", pcds);
+            final Properties environment = new Properties();
+            environment.setProperty(Context.INITIAL_CONTEXT_FACTORY, TestContextFactory.class.getName());
+            environment.put("test.context", context);
+            dataSource.setJndiEnvironment(environment);
+            dataSource.setDataSourceName("cpds");
+            dataSource.setDefaultMaxTotal(1);
+            dataSource.setDefaultBlockWhenExhausted(false);
+            if (shared) {
+                ((SharedPoolDataSource) dataSource).setMaxTotal(1);
+            }
+            try (final Connection connection = dataSource.getConnection(USER, PASS)) {
+                assertFalse(connection.isClosed());
+            }
+
+            context.unbind("cpds");
+            for (int attempt = 0; attempt < 3; attempt++) {
+                final SQLException failure = assertThrows(SQLException.class, () -> dataSource.getConnection(USER, "changed"));
+                assertEquals("NamingException encountered connecting to database", failure.getMessage());
+                assertInstanceOf(NameNotFoundException.class, failure.getCause());
+                assertEquals(0, shared ? ((SharedPoolDataSource) dataSource).getNumActive() : ((PerUserPoolDataSource) dataSource).getNumActive(USER));
+                assertEquals(1, shared ? ((SharedPoolDataSource) dataSource).getNumIdle() : ((PerUserPoolDataSource) dataSource).getNumIdle(USER));
+                try (final Connection connection = dataSource.getConnection(USER, PASS)) {
+                    assertFalse(connection.isClosed());
+                }
+            }
+        } finally {
+            context.close();
         }
     }
 
