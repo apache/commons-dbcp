@@ -189,6 +189,19 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
     }
 
     /**
+     * Invalidates a connection, ignoring cleanup failures.
+     *
+     * @param connection the connection to invalidate.
+     */
+    private void invalidateConnectionQuietly(final C connection) {
+        try {
+            pool.invalidateObject(connection);
+        } catch (final Exception ignored) {
+            // Ignore invalidation failures.
+        }
+    }
+
+    /**
      * Tests whether access to underlying JDBC objects is allowed.
      *
      * <p>
@@ -271,66 +284,48 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
         }
         // the existing transaction context ended (or we didn't have one), get the active transaction context
         transactionContext = transactionRegistry.getActiveTransactionContext();
-        // if there is an active transaction context, and it already has a shared connection, use it
-        if (transactionContext != null && transactionContext.getSharedConnection() != null) {
-            // A connection for the connection factory has already been enrolled
-            // in the transaction, replace our delegate with the enrolled connection
-            // return current connection to the pool
-            @SuppressWarnings("resource")
-            final C connection = getDelegateInternal();
+        C connection = getDelegateInternal();
+        // The shared connection comes from the same pool, so it is of type C.
+        @SuppressWarnings("unchecked")
+        final C sharedConnection = transactionContext == null ? null : (C) transactionContext.getSharedConnection();
+        if (sharedConnection != null) {
+            // Return any previous private connection before adopting the transaction's shared connection.
             setDelegate(null);
-            if (connection != null && transactionContext.getSharedConnection() != connection) {
+            if (connection != null && sharedConnection != connection) {
                 try {
                     pool.returnObject(connection);
                 } catch (final Exception e) {
-                    // whatever... try to invalidate the connection
-                    try {
-                        pool.invalidateObject(connection);
-                    } catch (final Exception ignored) {
-                        // no big deal
-                    }
+                    invalidateConnectionQuietly(connection);
                 }
             }
-            // add a listener to the transaction context
-            transactionContext.addTransactionContextListener(new CompletionListener());
-            // Set our delegate to the shared connection. Note that this will
-            // always be of type C since it has been shared by another
-            // connection from the same pool.
-            @SuppressWarnings("unchecked")
-            final C shared = (C) transactionContext.getSharedConnection();
-            setDelegate(shared);
-            // remember that we are using a shared connection, so it can be cleared after the
-            // transaction completes
-            isSharedConnection = true;
-        } else {
-            C connection = getDelegateInternal();
-            // if our delegate is null, create one
-            if (connection == null) {
-                try {
-                    // borrow a new connection from the pool
-                    connection = pool.borrowObject();
-                    setDelegate(connection);
-                } catch (final Exception e) {
-                    throw new SQLException("Unable to acquire a new connection from the pool", e);
-                }
+        } else if (connection == null) {
+            try {
+                // borrow a new connection from the pool
+                connection = pool.borrowObject();
+                setDelegate(connection);
+            } catch (final Exception e) {
+                transactionContext = null;
+                throw new SQLException("Unable to acquire a new connection from the pool", e);
             }
-            // if we have a transaction, out delegate becomes the shared delegate
-            if (transactionContext != null) {
-                // add a listener to the transaction context
+        }
+        if (transactionContext != null) {
+            try {
                 transactionContext.addTransactionContextListener(new CompletionListener());
-                // register our connection as the shared connection
-                try {
+                if (sharedConnection != null) {
+                    setDelegate(sharedConnection);
+                    isSharedConnection = true;
+                } else {
                     transactionContext.setSharedConnection(connection);
-                } catch (final SQLException e) {
-                    // transaction is hosed
-                    transactionContext = null;
-                    try {
-                        pool.invalidateObject(connection);
-                    } catch (final Exception ignored) {
-                        // we are try but no luck
-                    }
-                    throw e;
                 }
+            } catch (final SQLException e) {
+                transactionContext = null;
+                setDelegate(null);
+                isSharedConnection = false;
+                if (sharedConnection == null) {
+                    // A shared connection is owned by another managed connection.
+                    invalidateConnectionQuietly(connection);
+                }
+                throw e;
             }
         }
         // autoCommit may have been changed directly on the underlying
