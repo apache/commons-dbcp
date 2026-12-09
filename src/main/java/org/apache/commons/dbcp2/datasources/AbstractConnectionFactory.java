@@ -143,7 +143,7 @@ class AbstractConnectionFactory {
                         stmt.setQueryTimeout(timeoutSeconds);
                     }
                     rset = stmt.executeQuery(validationQuery);
-                    valid = rset.next();
+                    valid = rset.next(); // NOPMD - CheckResultSet: the result determines the returned connection validity.
                     if (rollbackAfterValidation) {
                         conn.rollback();
                     }
