@@ -22,7 +22,7 @@
   <parent>
     <groupId>org.apache.commons</groupId>
     <artifactId>commons-parent</artifactId>
-    <version>107</version>
+    <version>108</version>
   </parent>
   <modelVersion>4.0.0</modelVersion>
   <artifactId>commons-dbcp2</artifactId>
@@ -250,7 +250,7 @@
     <dbcp.docker.mysql.image>mysql:8.4.13</dbcp.docker.mysql.image>
     <dbcp.docker.mariadb.image>mariadb:11.8.6</dbcp.docker.mariadb.image>
     <dbcp.docker.oracle.image>gvenzl/oracle-xe:21.3.0-slim-faststart</dbcp.docker.oracle.image>
-    <dbcp.docker.sqlserver.image>mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04</dbcp.docker.sqlserver.image>
+    <dbcp.docker.sqlserver.image>mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04</dbcp.docker.sqlserver.image>
     <dbcp.docker.oracle.password>DbcpOracle_123</dbcp.docker.oracle.password>
     <dbcp.docker.sqlserver.password>PoolTest_123!</dbcp.docker.sqlserver.password>
     <dbcp.test.databases>postgresql,mysql,mariadb,oracle,sqlserver</dbcp.test.databases>
