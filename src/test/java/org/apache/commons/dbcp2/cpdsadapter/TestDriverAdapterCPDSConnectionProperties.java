@@ -138,6 +138,10 @@ class TestDriverAdapterCPDSConnectionProperties {
         assertEquals(password, properties.getProperty(Constants.KEY_PASSWORD));
     }
 
+    private static Stream<Arguments> concurrentCredentialArguments() {
+        return Stream.of(PropertiesMode.values()).flatMap(mode -> Stream.of(false, true).map(defaultFirst -> Arguments.of(mode, defaultFirst)));
+    }
+
     private static Stream<Arguments> credentialArguments() {
         return Stream.of(PropertiesMode.values()).flatMap(mode -> Stream.of(null, "", "u2").flatMap(user ->
                 Stream.of(null, "", "p2").flatMap(password -> Stream.of(false, true).flatMap(poolStatements ->
@@ -201,6 +205,25 @@ class TestDriverAdapterCPDSConnectionProperties {
             final DriverAdapterCPDS dataSource = newDataSource(driver, newProperties(mode));
             assertConcurrentUsers(driver, () -> getUserName(dataSource.getPooledConnection("u1", "p1")),
                     () -> getUserName(dataSource.getPooledConnection("u2", "p2")));
+        }
+    }
+
+    @ParameterizedTest(name = "{0}, defaultFirst={1}")
+    @MethodSource("concurrentCredentialArguments")
+    void testConcurrentDefaultAndExplicitCredentials(final PropertiesMode mode, final boolean defaultFirst) throws Exception {
+        try (RecordingDriver driver = new RecordingDriver()) {
+            final Properties properties = newProperties(mode);
+            final DriverAdapterCPDS dataSource = newDataSource(driver, properties);
+            dataSource.setUser(defaultFirst ? "u1" : "u2");
+            dataSource.setPassword(defaultFirst ? "p1" : "p2");
+            final Properties original = properties == null ? null : (Properties) properties.clone();
+            final Callable<String> defaultConnection = () -> getUserName(dataSource.getPooledConnection());
+            final Callable<String> explicitConnection = () -> getUserName(
+                    dataSource.getPooledConnection(defaultFirst ? "u2" : "u1", defaultFirst ? "p2" : "p1"));
+            assertConcurrentUsers(driver, defaultFirst ? defaultConnection : explicitConnection, defaultFirst ? explicitConnection : defaultConnection);
+            assertEquals(original, properties);
+            assertEquals(defaultFirst ? "u1" : "u2", dataSource.getUser());
+            assertEquals(defaultFirst ? "p1" : "p2", dataSource.getPassword());
         }
     }
 
@@ -303,7 +326,17 @@ class TestDriverAdapterCPDSConnectionProperties {
             final Properties original = properties == null ? null : (Properties) properties.clone();
             final AtomicInteger attempts = new AtomicInteger();
             driver.beforeConnect = request -> {
-                if (attempts.incrementAndGet() <= failures) {
+                final int attempt = attempts.incrementAndGet();
+                if (attempt == 1) {
+                    assertNull(request.getProperty("driverOption"));
+                    request.setProperty("driverOption", "modified");
+                    request.remove("ssl");
+                } else {
+                    // Without configured properties, DriverManager creates fresh properties for each attempt.
+                    assertEquals(mode == PropertiesMode.ABSENT ? null : "modified", request.getProperty("driverOption"));
+                    assertNull(request.getProperty("ssl"));
+                }
+                if (attempt <= failures) {
                     throw new ClassCircularityError("Simulated driver class loading failure");
                 }
             };
@@ -326,10 +359,17 @@ class TestDriverAdapterCPDSConnectionProperties {
             final Properties properties = newProperties(mode);
             final DriverAdapterCPDS dataSource = newDataSource(driver, properties);
             final Properties original = properties == null ? null : (Properties) properties.clone();
+            driver.beforeConnect = request -> {
+                assertNull(request.getProperty("driverOption"));
+                assertEquals(original == null ? null : original.getProperty("ssl"), request.getProperty("ssl"));
+                request.setProperty("driverOption", "modified");
+                request.remove("ssl");
+            };
             assertThrows(SQLException.class, () -> dataSource.getPooledConnection("u1", "incorrect"));
             assertEquals(1, driver.requests.size());
             assertEquals(original, properties);
             assertEquals("foo", getUserName(dataSource.getPooledConnection()));
+            assertEquals(original, properties);
         }
     }
 }
