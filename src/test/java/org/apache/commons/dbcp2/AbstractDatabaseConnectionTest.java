@@ -48,6 +48,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.arjuna.ats.internal.jta.transaction.arjunacore.TransactionManagerImple;
 import com.arjuna.ats.jta.common.jtaPropertyManager;
@@ -249,6 +250,97 @@ abstract class AbstractDatabaseConnectionTest extends AbstractDatabaseTest {
         }
     }
 
+    /** The first operation after begin must see the new transaction, even on a previously borrowed handle. */
+    @Test
+    void testManagedAutoCommitAcrossTransactionBoundaries() throws Exception {
+        final TransactionManager manager = new TransactionManagerImpl();
+        try (BasicManagedDataSource pool = new BasicManagedDataSource()) {
+            database.configure(pool, url);
+            pool.setTransactionManager(manager);
+            try (Connection connection = pool.getConnection()) {
+                manager.begin();
+                try {
+                    assertThrows(SQLException.class, () -> connection.setAutoCommit(true));
+                    insert(connection);
+                } finally {
+                    manager.rollback();
+                }
+                assertEquals(0, countRows());
+                connection.setAutoCommit(false);
+                assertFalse(connection.getAutoCommit());
+                connection.rollback();
+            }
+        }
+    }
+
+    /** Executing a statement can be the first use of a managed connection in a transaction. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testManagedStatementCreatedBeforeBegin(final boolean prepared) throws Exception {
+        final TransactionManager manager = new TransactionManagerImpl();
+        final String sql = "INSERT INTO " + table + " (value_column) VALUES ('before')";
+        try (BasicManagedDataSource pool = new BasicManagedDataSource()) {
+            database.configure(pool, url);
+            pool.setTransactionManager(manager);
+            try (Connection connection = pool.getConnection();
+                    Statement statement = prepared ? connection.prepareStatement(sql) : connection.createStatement()) {
+                manager.begin();
+                try {
+                    assertEquals(1, prepared ? ((PreparedStatement) statement).executeUpdate() : statement.executeUpdate(sql));
+                } finally {
+                    manager.rollback();
+                }
+                assertEquals(0, countRows());
+            }
+        }
+    }
+
+    /** A statement cannot follow its logical connection to another handle's shared transaction resource. */
+    @Test
+    void testManagedStatementCannotUsePreviousDelegate() throws Exception {
+        final TransactionManager manager = new TransactionManagerImpl();
+        try (BasicManagedDataSource pool = new BasicManagedDataSource()) {
+            database.configure(pool, url);
+            pool.setTransactionManager(manager);
+            try (Connection connection = pool.getConnection(); Statement previous = connection.createStatement()) {
+                manager.begin();
+                try (Connection owner = pool.getConnection()) {
+                    assertFalse(owner.getAutoCommit());
+                    assertThrows(SQLException.class, () -> previous.executeUpdate("INSERT INTO " + table + " (value_column) VALUES ('stale')"));
+                    insert(connection);
+                    assertEquals(1, pool.getNumActive());
+                } finally {
+                    manager.rollback();
+                }
+                assertEquals(0, countRows());
+            }
+        }
+    }
+
+    /** A transaction that refuses registration or enlistment must never run the statement in auto-commit mode. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testManagedStatementFirstUsedAfterRollbackOnly(final boolean narayana) throws Exception {
+        final TransactionManager manager = narayana ? new TransactionManagerImple() : new TransactionManagerImpl();
+        try (BasicManagedDataSource pool = new BasicManagedDataSource()) {
+            database.configure(pool, url);
+            pool.setTransactionManager(manager);
+            pool.setPoolPreparedStatements(true);
+            try (Connection connection = pool.getConnection();
+                    PreparedStatement statement = connection.prepareStatement("INSERT INTO " + table + " (value_column) VALUES ('before')")) {
+                manager.begin();
+                try {
+                    manager.setRollbackOnly();
+                    assertThrows(SQLException.class, statement::executeUpdate);
+                } finally {
+                    manager.rollback();
+                }
+            }
+            assertEquals(0, countRows());
+            assertEquals(0, pool.getNumActive());
+        }
+    }
+
     /** Exercises commit and rollback with both transaction managers and real local/XA connections. */
     @ParameterizedTest(name = "narayana={0}, xa={1}, commit={2}")
     @MethodSource("transactions")
@@ -326,6 +418,29 @@ abstract class AbstractDatabaseConnectionTest extends AbstractDatabaseTest {
             }
             assertEquals(3, countRows());
             assertEquals(0, pool.getNumActive());
+        }
+    }
+
+    /** A row limit on one logical statement must not truncate the next borrower's result. */
+    @Test
+    void testPooledStatementRestoresMaxRows() throws Exception {
+        final String sql = "SELECT id FROM " + table;
+        try (BasicDataSource pool = createPool()) {
+            pool.setPoolPreparedStatements(true);
+            try (Connection first = pool.getConnection(); PreparedStatement statement = first.prepareStatement(sql)) {
+                insert(first);
+                insert(first);
+                insert(first);
+                statement.setMaxRows(1);
+            }
+            try (Connection second = pool.getConnection(); PreparedStatement statement = second.prepareStatement(sql);
+                    ResultSet result = statement.executeQuery()) {
+                int count = 0;
+                while (result.next()) {
+                    count++;
+                }
+                assertEquals(3, count);
+            }
         }
     }
 

@@ -329,6 +329,8 @@ public class PoolingConnection extends DelegatingConnection<Connection>
 
     private String getSchemaOrNull() {
         try {
+            // A statement prepared after a SQL schema change must use the current session's schema in its key.
+            clearCachedSchema();
             return getSchema();
         } catch (final SQLException ignored) {
             return null;

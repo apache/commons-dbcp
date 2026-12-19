@@ -21,6 +21,8 @@ import java.sql.SQLException;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
+import javax.transaction.RollbackException;
+
 import org.apache.commons.dbcp2.DelegatingConnection;
 import org.apache.commons.pool2.ObjectPool;
 
@@ -93,13 +95,13 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
         this.transactionRegistry = transactionRegistry;
         this.accessToUnderlyingConnectionAllowed = accessToUnderlyingConnectionAllowed;
         this.lock = new ReentrantLock();
-        updateTransactionStatus();
+        updateTransactionStatus(true);
     }
 
     @Override
     protected void checkOpen() throws SQLException {
         super.checkOpen();
-        updateTransactionStatus();
+        updateTransactionStatus(false);
     }
 
     /**
@@ -109,7 +111,9 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
      * @throws SQLException Thrown when the connection is enlisted in a transaction.
      */
     private void checkTransactionContext(final String operation) throws SQLException {
-        if (transactionContext != null) {
+        // Check the thread association before enlisting. A timed-out transaction can still be associated with the thread.
+        super.checkOpen();
+        if (transactionRegistry.getActiveTransactionContext() != null) {
             throw new SQLException("Cannot " + operation + " while enlisted in a transaction");
         }
     }
@@ -268,22 +272,39 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
         }
     }
 
-    private void updateTransactionStatus() throws SQLException {
-        // if there is an active transaction context, assure the transaction context hasn't changed
-        if (transactionContext != null && !transactionContext.isTransactionComplete()) {
-            if (transactionContext.isActive()) {
+    /**
+     * Updates the connection's association with the calling thread's transaction.
+     *
+     * @param opening whether the handle is being acquired, before any JDBC operation.
+     * @throws SQLException if the connection cannot participate in the current transaction.
+     */
+    private void updateTransactionStatus(final boolean opening) throws SQLException {
+        if (transactionContext != null) {
+            final boolean complete = transactionContext.isTransactionComplete();
+            if (!complete && transactionContext.isActive()) {
                 if (transactionContext != transactionRegistry.getActiveTransactionContext()) {
                     throw new SQLException("Connection cannot be used while enlisted in another transaction");
                 }
                 return;
             }
-            // transaction should have been cleared up by TransactionContextListener, but in
-            // rare cases another lister could have registered which uses the connection before
-            // our listener is called. In that rare case, trigger the transaction complete call now
-            transactionComplete();
+            // The owner can mark the context complete before this handle's listener detaches the shared delegate.
+            // Reject the pending operation before it can use the owner's connection or borrow a replacement.
+            if (isSharedConnection) {
+                transactionComplete();
+                throw new SQLException("Cannot use a shared connection after transaction completion");
+            }
+            if (!complete) {
+                // Another completion listener used the owner before its own callback ran.
+                transactionComplete();
+            }
         }
         // the existing transaction context ended (or we didn't have one), get the active transaction context
-        transactionContext = transactionRegistry.getActiveTransactionContext();
+        final TransactionContext current = transactionRegistry.getActiveTransactionContext();
+        // A timeout can leave the completed transaction on this thread. Rejoining it would turn its owner into a borrower.
+        if (current != null && current == transactionContext && current.isTransactionComplete()) {
+            throw new SQLException("Cannot rejoin a completed transaction");
+        }
+        transactionContext = current;
         C connection = getDelegateInternal();
         // The shared connection comes from the same pool, so it is of type C.
         @SuppressWarnings("unchecked")
@@ -319,6 +340,14 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
                 }
             } catch (final SQLException e) {
                 transactionContext = null;
+                if (sharedConnection == null && e.getCause() instanceof RollbackException) {
+                    // DBCP-564: A rollback-only transaction can refuse the listener or the resource. Keep the private
+                    // connection so that close() can return it without a callback, but never execute without enlistment.
+                    if (opening) {
+                        return;
+                    }
+                    throw e;
+                }
                 setDelegate(null);
                 isSharedConnection = false;
                 if (sharedConnection == null) {

@@ -30,6 +30,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.RowId;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLType;
 import java.sql.SQLXML;
 import java.sql.Statement;
@@ -57,6 +58,15 @@ import java.util.Objects;
  */
 public class DelegatingPreparedStatement extends DelegatingStatement implements PreparedStatement {
 
+    /** Whether this statement may still have a batch queued on the driver. */
+    private volatile boolean batchAdded;
+
+    /** Original row limit when the large setter was used first or the limit exceeds the integer range. */
+    private Long originalLargeMaxRows;
+
+    /** Original row limit to restore with the ordinary setter. */
+    private Integer originalMaxRows;
+
     /** Driver timeout before the first change, restored when this statement is returned to a pool. */
     private Integer originalQueryTimeout;
 
@@ -77,10 +87,37 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
     public void addBatch() throws SQLException {
         checkOpen();
         try {
+            batchAdded = true;
             getDelegatePreparedStatement().addBatch();
         } catch (final SQLException e) {
             handleException(e);
         }
+    }
+
+    /**
+     * Saves the driver row limit once for both setters. Ordinary row limits do not require JDBC large-update support.
+     *
+     * @param large whether the caller is using the large row limit setter.
+     * @throws SQLException if the driver cannot report the current limit.
+     */
+    final void cacheOriginalMaxRows(final boolean large) throws SQLException {
+        if (originalMaxRows != null || originalLargeMaxRows != null) {
+            return;
+        }
+        // getMaxRows() can return zero or truncate an existing limit above Integer.MAX_VALUE.
+        final long limit = large ? getLargeMaxRows() : getLargeMaxRowsIfSupported();
+        if (large || limit > Integer.MAX_VALUE) {
+            originalLargeMaxRows = limit;
+        } else {
+            // The JDBC default implementation of getLargeMaxRows() returns zero even when an ordinary limit is set.
+            originalMaxRows = limit == 0 ? getMaxRows() : (int) limit;
+        }
+    }
+
+    @Override
+    public void clearBatch() throws SQLException {
+        super.clearBatch();
+        batchAdded = false;
     }
 
     @Override
@@ -95,10 +132,7 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
 
     @Override
     public boolean execute() throws SQLException {
-        checkOpen();
-        if (getConnectionInternal() != null) {
-            getConnectionInternal().setLastUsed();
-        }
+        checkOpenForExecution();
         try {
             return getDelegatePreparedStatement().execute();
         } catch (final SQLException e) {
@@ -112,7 +146,7 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
      */
     @Override
     public long executeLargeUpdate() throws SQLException {
-        checkOpen();
+        checkOpenForExecution();
         try {
             return getDelegatePreparedStatement().executeLargeUpdate();
         } catch (final SQLException e) {
@@ -123,10 +157,7 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
 
     @Override
     public ResultSet executeQuery() throws SQLException {
-        checkOpen();
-        if (getConnectionInternal() != null) {
-            getConnectionInternal().setLastUsed();
-        }
+        checkOpenForExecution();
         try {
             return DelegatingResultSet.wrapResultSet(this, getDelegatePreparedStatement().executeQuery());
         } catch (final SQLException e) {
@@ -137,10 +168,7 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
 
     @Override
     public int executeUpdate() throws SQLException {
-        checkOpen();
-        if (getConnectionInternal() != null) {
-            getConnectionInternal().setLastUsed();
-        }
+        checkOpenForExecution();
         try {
             return getDelegatePreparedStatement().executeUpdate();
         } catch (final SQLException e) {
@@ -151,6 +179,20 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
 
     private PreparedStatement getDelegatePreparedStatement() {
         return (PreparedStatement) getDelegateInternal();
+    }
+
+    /**
+     * Checks for a large limit before changing the ordinary row limit.
+     *
+     * @return the large row limit, or zero if the driver does not support the large getter.
+     * @throws SQLException if reading the limit fails for another reason.
+     */
+    private long getLargeMaxRowsIfSupported() throws SQLException {
+        try {
+            return getLargeMaxRows();
+        } catch (final SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+            return 0;
+        }
     }
 
     @Override
@@ -176,12 +218,11 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
     }
 
     /**
-     * Prepares internal states before calling {@link #passivate()}, restoring any saved query timeout.
-     * A failure to restore the timeout prevents this statement from being reused by the pool.
+     * Detaches this statement and closes its results before the pool reuses or destroys the delegate.
      *
-     * @throws SQLException Thrown closing a traced resource or calling {@link #passivate()}.
+     * @throws SQLException if closing a traced resource fails.
      */
-    protected void prepareToReturn() throws SQLException {
+    final void closeTracedResources() throws SQLException {
         setClosedInternal(true);
         removeThisTrace(getConnectionInternal());
         // The JDBC spec requires that a statement close any open
@@ -196,6 +237,28 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
             if (!thrownList.isEmpty()) {
                 throw new SQLExceptionList(thrownList);
             }
+        }
+    }
+
+    /**
+     * Clears pending batches and restores the original row limit and query timeout before returning to the pool.
+     * A failure to reset the statement prevents it from being reused.
+     *
+     * @throws SQLException if closing a traced resource or resetting the statement fails.
+     */
+    protected void prepareToReturn() throws SQLException {
+        closeTracedResources();
+        // DBCP-372: Some drivers reject clearBatch() during connection cleanup. Only call it for a pending batch.
+        if (batchAdded) {
+            getDelegatePreparedStatement().clearBatch();
+            batchAdded = false;
+        }
+        if (originalMaxRows != null) {
+            getDelegatePreparedStatement().setMaxRows(originalMaxRows);
+            originalMaxRows = null;
+        } else if (originalLargeMaxRows != null) {
+            getDelegatePreparedStatement().setLargeMaxRows(originalLargeMaxRows);
+            originalLargeMaxRows = null;
         }
         if (originalQueryTimeout != null) {
             getDelegatePreparedStatement().setQueryTimeout(originalQueryTimeout);
@@ -430,7 +493,7 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
     }
 
     /**
-     * Sets the delegate, discarding any saved query timeout when the delegate changes.
+     * Sets the delegate, discarding any saved statement state when the delegate changes.
      *
      * @param statement the new delegate.
      * @since 2.15.0
@@ -438,6 +501,9 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
     @Override
     public void setDelegate(final Statement statement) {
         if (getDelegateInternal() != statement) {
+            batchAdded = false;
+            originalLargeMaxRows = null;
+            originalMaxRows = null;
             originalQueryTimeout = null;
         }
         super.setDelegate(statement);

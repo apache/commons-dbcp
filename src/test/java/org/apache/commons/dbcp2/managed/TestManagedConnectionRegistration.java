@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -196,6 +197,23 @@ class TestManagedConnectionRegistration {
         }
     }
 
+    /** Completion on a background thread can precede disassociation from the application thread. */
+    @Test
+    void testCompletedTransactionCannotReclaimOwnerOnExecution() throws SQLException {
+        try (Fixture fixture = new Fixture(false)) {
+            fixture.beginTransaction();
+            try (ManagedConnection<PoolableConnection> owner = fixture.openConnection(); Statement statement = owner.createStatement()) {
+                fixture.status = Status.STATUS_ROLLEDBACK;
+                fixture.synchronizations.forEach(synchronization -> synchronization.afterCompletion(fixture.status));
+                fixture.synchronizations.clear();
+                assertThrows(SQLException.class, () -> statement.execute("SELECT DUMMY FROM DUAL"));
+                fixture.activeTransaction = null;
+            }
+            assertEquals(0, fixture.pool.getNumActive());
+            assertEquals(1, fixture.pool.getReturnedCount());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testConnectionInvalidatedWhenListenerRegistrationFails(final boolean interposed) {
@@ -350,6 +368,24 @@ class TestManagedConnectionRegistration {
         }
     }
 
+    /** A rollback-only transaction may refuse either synchronization registration or the subsequent resource enlistment. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRollbackOnlyCannotExposeUnenlistedConnection(final boolean interposed) throws SQLException {
+        try (Fixture fixture = new Fixture(interposed)) {
+            fixture.beginTransaction();
+            fixture.status = Status.STATUS_MARKED_ROLLBACK;
+            try (ManagedConnection<PoolableConnection> connection = fixture.openConnection()) {
+                final SQLException failure = assertThrows(SQLException.class, connection::createStatement);
+                assertInstanceOf(RollbackException.class, failure.getCause());
+                assertNull(fixture.registry.getActiveTransactionContext().getSharedConnection());
+                assertNull(connection.getTransactionContext());
+            }
+            assertEquals(0, fixture.pool.getNumActive());
+            assertEquals(1, fixture.pool.getReturnedCount());
+        }
+    }
+
     @Test
     void testRollbackOnlyRegistrationRetainsExistingHandling() throws SQLException {
         try (Fixture fixture = new Fixture(false)) {
@@ -384,6 +420,35 @@ class TestManagedConnectionRegistration {
                 assertEquals(1, fixture.pool.getReturnedCount());
                 assertEquals(0, fixture.pool.getNumActive());
             }
+        }
+    }
+
+    /** A statement can run from another completion listener before this handle receives its own callback. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSharedStatementDuringCompletion(final boolean ownerNotified) throws SQLException {
+        try (Fixture fixture = new Fixture(false)) {
+            fixture.beginTransaction();
+            try (ManagedConnection<PoolableConnection> owner = fixture.openConnection();
+                    ManagedConnection<PoolableConnection> shared = fixture.openConnection();
+                    Statement previous = shared.createStatement()) {
+                assertSame(owner.getDelegate(), shared.getDelegate());
+                fixture.activeTransaction = null;
+                fixture.status = Status.STATUS_ROLLEDBACK;
+                if (ownerNotified) {
+                    fixture.synchronizations.remove(0).afterCompletion(fixture.status);
+                }
+                assertThrows(SQLException.class, () -> previous.execute("SELECT DUMMY FROM DUAL"));
+                assertNull(shared.getDelegate());
+                assertEquals(1, fixture.pool.getBorrowedCount());
+                fixture.synchronizations.forEach(synchronization -> synchronization.afterCompletion(fixture.status));
+                fixture.synchronizations.clear();
+                shared.createStatement().close();
+                assertNotSame(owner.getDelegate(), shared.getDelegate());
+                assertThrows(SQLException.class, () -> previous.execute("SELECT DUMMY FROM DUAL"));
+            }
+            assertEquals(0, fixture.pool.getNumActive());
+            assertEquals(2, fixture.pool.getReturnedCount());
         }
     }
 }

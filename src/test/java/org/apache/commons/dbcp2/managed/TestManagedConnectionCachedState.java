@@ -18,9 +18,15 @@
 package org.apache.commons.dbcp2.managed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
@@ -41,6 +47,8 @@ import org.apache.geronimo.transaction.manager.TransactionManagerImpl;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Test for ManagedConnection cached state.
@@ -127,4 +135,73 @@ public class TestManagedConnectionCachedState {
         assertEquals(0, swallowedExceptionRecorder.getExceptions().size());
     }
 
+    /** Each operation runs first on a handle obtained outside the transaction. */
+    @Test
+    void testLocalControlOnFirstUse() throws Exception {
+        try (Connection first = getConnection(); Connection second = getConnection(); Connection third = getConnection()) {
+            transactionManager.begin();
+            try {
+                assertThrows(SQLException.class, first::commit);
+                assertThrows(SQLException.class, second::rollback);
+                assertThrows(SQLException.class, () -> third.setReadOnly(true));
+            } finally {
+                transactionManager.rollback();
+            }
+            first.setAutoCommit(false);
+            assertFalse(first.getAutoCommit());
+        }
+    }
+
+    /** Statements from a shared connection cannot be reused after the transaction releases the shared delegate. */
+    @Test
+    void testSharedStatementAfterCompletion() throws Exception {
+        transactionManager.begin();
+        try (Connection owner = getConnection(); Connection shared = getConnection(); Statement statement = shared.createStatement()) {
+            assertFalse(owner.getAutoCommit());
+            transactionManager.commit();
+            final long borrowed = pool.getBorrowedCount();
+            assertThrows(SQLException.class, () -> statement.execute("SELECT DUMMY FROM DUAL"));
+            assertEquals(borrowed, pool.getBorrowedCount());
+            assertTrue(shared.getAutoCommit());
+            assertThrows(SQLException.class, () -> statement.execute("SELECT DUMMY FROM DUAL"));
+        } finally {
+            if (transactionManager.getTransaction() != null) {
+                transactionManager.rollback();
+            }
+        }
+    }
+
+    /** All execution paths must enlist an existing statement before calling the driver. */
+    @ParameterizedTest
+    @ValueSource(strings = {"execute", "query", "batch", "largeBatch", "largeUpdate"})
+    void testCallableEnlistsOnExecution(final String operation) throws Exception {
+        try (ManagedConnection<?> connection = (ManagedConnection<?>) getConnection();
+                PreparedStatement statement = connection.prepareCall("SELECT DUMMY FROM DUAL")) {
+            transactionManager.begin();
+            try {
+                switch (operation) {
+                case "execute":
+                    statement.execute();
+                    break;
+                case "query":
+                    statement.executeQuery().close();
+                    break;
+                case "batch":
+                    statement.executeBatch();
+                    break;
+                case "largeBatch":
+                    statement.executeLargeBatch();
+                    break;
+                case "largeUpdate":
+                    statement.executeLargeUpdate();
+                    break;
+                default:
+                    throw new IllegalArgumentException(operation);
+                }
+                assertNotNull(connection.getTransactionContext());
+            } finally {
+                transactionManager.rollback();
+            }
+        }
+    }
 }

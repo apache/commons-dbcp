@@ -64,11 +64,17 @@ import org.apache.commons.dbcp2.managed.ManagedConnection;
  */
 public class DelegatingConnection<C extends Connection> extends AbandonedTrace implements Connection {
 
+    /** Marks a detached connection without allocating a new token on close. */
+    private static final Object DETACHED = new Object();
+
     private static final Map<String, ClientInfoStatus> EMPTY_FAILED_PROPERTIES = Collections
             .<String, ClientInfoStatus>emptyMap();
 
     /** My delegate {@link Connection}. */
     private volatile C connection;
+
+    /** Distinguishes successive delegate assignments, even if the pool lends the same object again. */
+    private volatile Object delegateToken;
 
     private volatile boolean closed;
     private volatile boolean cacheState = true;
@@ -132,6 +138,15 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
                 throw new SQLException("Connection " + label + " is closed.");
             }
             throw new SQLException("Connection is null.");
+        }
+    }
+
+    /** Clears the schema cached by each wrapper after possible schema changes outside {@link #setSchema(String)}. */
+    final void clearCachedSchema() {
+        cachedSchema = null;
+        final C delegate = connection;
+        if (delegate instanceof DelegatingConnection) {
+            ((DelegatingConnection<?>) delegate).clearCachedSchema();
         }
     }
 
@@ -440,6 +455,15 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
      */
     protected final C getDelegateInternal() {
         return connection;
+    }
+
+    /**
+     * Gets the current delegate assignment for statements created by this connection.
+     *
+     * @return the identity token, or null for the original delegate.
+     */
+    final Object getDelegateToken() {
+        return delegateToken;
     }
 
     @Override
@@ -1011,6 +1035,9 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
      *            my delegate, may be null.
      */
     public void setDelegate(final C connection) {
+        if (this.connection != connection) {
+            delegateToken = connection == null ? DETACHED : new Object();
+        }
         this.connection = connection;
     }
 
