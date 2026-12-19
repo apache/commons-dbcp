@@ -17,13 +17,22 @@
 package org.apache.commons.dbcp2.managed;
 
 import java.sql.Connection;
+import java.sql.SQLClientInfoException;
 import java.sql.SQLException;
+import java.sql.Savepoint;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
 import javax.transaction.RollbackException;
 
 import org.apache.commons.dbcp2.DelegatingConnection;
+import org.apache.commons.dbcp2.Jdbc41Bridge;
 import org.apache.commons.pool2.ObjectPool;
 
 /**
@@ -37,7 +46,7 @@ import org.apache.commons.pool2.ObjectPool;
  * some vendors do not properly implement this.
  *
  * <p>
- * When enlisted in a transaction the setAutoCommit(), commit(), rollback(), and setReadOnly() methods throw a
+ * When enlisted in a transaction the setAutoCommit(), commit(), rollback(), setSavepoint(), and setReadOnly() methods throw a
  * SQLException. This is necessary to assure that the transaction completes as a single unit.
  * </p>
  *
@@ -77,6 +86,18 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
     private boolean isSharedConnection;
     private final Lock lock;
 
+    /** Client properties written by this logical handle, independent of its current physical session. */
+    private final Map<String, String> localClientInfo = new HashMap<>();
+
+    /** A successful bulk setter explicitly clears all properties omitted by the caller. */
+    private volatile boolean clientInfoReplaced;
+
+    /** The physical session's settings before this private handle changed them. */
+    private Properties originalClientInfo;
+
+    /** A private write failed and the driver could not report whether it was applied. */
+    private volatile boolean privateClientInfoUnconfirmed;
+
     /**
      * Constructs a new instance responsible for managing a database connection in a transactional environment.
      *
@@ -96,6 +117,15 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
         this.accessToUnderlyingConnectionAllowed = accessToUnderlyingConnectionAllowed;
         this.lock = new ReentrantLock();
         updateTransactionStatus(true);
+    }
+
+    @Override
+    protected void captureClientInfo() throws SQLException {
+        if (transactionContext != null) {
+            transactionContext.captureClientInfo();
+        } else if (originalClientInfo == null) {
+            originalClientInfo = TransactionContext.readClientInfo(getDelegateInternal());
+        }
     }
 
     @Override
@@ -141,6 +171,13 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
                         // A completion callback must not close this delegate after it has been borrowed again.
                         setDelegate(null);
                     }
+                } else {
+                    // The transaction retains the physical connection, but this handle owns its statements and results.
+                    try {
+                        passivate();
+                    } finally {
+                        transactionContext.clearClientInfo(this);
+                    }
                 }
             } finally {
                 try {
@@ -170,6 +207,18 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
     @Override
     public Connection getInnermostDelegate() {
         return isAccessToUnderlyingConnectionAllowed() ? super.getInnermostDelegate() : null;
+    }
+
+    @Override
+    public String getSchema() throws SQLException {
+        checkOpen();
+        // Other handles in this transaction can change the schema. Only the shared delegate can cache it.
+        try {
+            return Jdbc41Bridge.getSchema(getDelegateInternal());
+        } catch (final SQLException e) {
+            handleException(e);
+            return null;
+        }
     }
 
     /**
@@ -227,15 +276,218 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
     }
 
     @Override
+    public void rollback(final Savepoint savepoint) throws SQLException {
+        checkTransactionContext("rollback to a savepoint");
+        super.rollback(savepoint);
+    }
+
+    @Override
     public void setAutoCommit(final boolean autoCommit) throws SQLException {
         checkTransactionContext("set auto-commit");
         super.setAutoCommit(autoCommit);
     }
 
     @Override
+    public void setClientInfo(final Properties properties) throws SQLClientInfoException {
+        try {
+            super.setClientInfo(properties);
+        } catch (final SQLClientInfoException e) {
+            if (properties != null && canCheckClientInfo(e)) {
+                recordPartialClientInfo(properties, e);
+            }
+            throw e;
+        }
+        localClientInfo.clear();
+        if (properties != null) {
+            properties.stringPropertyNames().forEach(name -> localClientInfo.put(name, properties.getProperty(name)));
+        }
+        clientInfoReplaced = true;
+        privateClientInfoUnconfirmed = false;
+        if (transactionContext != null) {
+            transactionContext.replaceClientInfo(this, localClientInfo.keySet());
+        }
+    }
+
+    @Override
+    public void setClientInfo(final String name, final String value) throws SQLClientInfoException {
+        try {
+            super.setClientInfo(name, value);
+        } catch (final SQLClientInfoException e) {
+            if ((e.getFailedProperties() == null || e.getFailedProperties().isEmpty()) && canCheckClientInfo(e)) {
+                recordVerifiedChange(name, value, e);
+            }
+            throw e;
+        }
+        recordClientInfo(name, value);
+    }
+
+    /**
+     * Records a change after checkOpen has selected the handle's current session.
+     *
+     * @param name the property name.
+     * @param value the new value or null to remove it.
+     */
+    private void recordClientInfo(final String name, final String value) {
+        if (value == null && clientInfoReplaced) {
+            localClientInfo.remove(name);
+        } else {
+            localClientInfo.put(name, value);
+        }
+        if (transactionContext != null) {
+            transactionContext.recordClientInfo(this, name);
+        }
+    }
+
+    /**
+     * Accounts for partial success without taking ownership of a sibling's unchanged properties.
+     *
+     * @param properties the requested changes.
+     * @param failure the original driver exception.
+     */
+    private void recordPartialClientInfo(final Properties properties, final SQLClientInfoException failure) {
+        final boolean reported = failure.getFailedProperties() != null && !failure.getFailedProperties().isEmpty();
+        final Set<String> requested = properties.stringPropertyNames();
+        for (final String name : requested) {
+            final String value = properties.getProperty(name);
+            if (reported && !failure.getFailedProperties().containsKey(name)) {
+                recordClientInfo(name, value);
+            } else {
+                // A driver can clear the old value before rejecting its replacement.
+                recordVerifiedChange(name, value, failure);
+            }
+        }
+        // A bulk setter can clear omitted properties before rejecting a requested value.
+        final Set<String> omitted;
+        if (transactionContext == null) {
+            omitted = new HashSet<>(localClientInfo.keySet());
+            if (originalClientInfo != null) {
+                omitted.addAll(originalClientInfo.stringPropertyNames());
+            }
+        } else {
+            omitted = transactionContext.getClientInfoNames();
+        }
+        omitted.removeAll(requested);
+        omitted.forEach(name -> recordVerifiedChange(name, null, failure));
+    }
+
+    /**
+     * Checks that a failed setter can inspect the session. Enlistment and cleanup can fail before the setter reaches the driver.
+     *
+     * @param failure the original driver exception.
+     * @return whether this handle can check for partial success.
+     */
+    private boolean canCheckClientInfo(final SQLClientInfoException failure) {
+        if (isClosedInternal() || getDelegateInternal() == null || isDisconnectionException(failure)) {
+            return false;
+        }
+        if (transactionContext == null) {
+            return originalClientInfo != null;
+        }
+        try {
+            return !transactionContext.isTransactionComplete() && !transactionContext.isClientInfoRestorePending()
+                    && transactionContext == transactionRegistry.getActiveTransactionContext();
+        } catch (final SQLException e) {
+            if (e != failure) {
+                failure.addSuppressed(e);
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Records an unreported change only if the driver confirms it.
+     *
+     * @param name the property to check.
+     * @param value the requested value, or null for a removal.
+     * @param failure the original exception to preserve if verification also fails.
+     */
+    private void recordVerifiedChange(final String name, final String value, final SQLClientInfoException failure) {
+        final String previous;
+        if (transactionContext != null) {
+            previous = transactionContext.getRecordedClientInfo(name);
+        } else if (clientInfoReplaced || localClientInfo.containsKey(name)) {
+            previous = localClientInfo.get(name);
+        } else {
+            previous = originalClientInfo.getProperty(name);
+        }
+        final boolean rejected = failure.getFailedProperties() != null && failure.getFailedProperties().containsKey(name);
+        if (previous == null && (rejected || value == null)) {
+            return;
+        }
+        try {
+            final String actual = readClientInfoAfterFailure(name, failure);
+            if (Objects.equals(previous, actual)) {
+                return;
+            }
+            if (!rejected && Objects.equals(value, actual)) {
+                recordClientInfo(name, value);
+                return;
+            }
+        } catch (final SQLException | AbstractMethodError e) {
+            if (e != failure) {
+                failure.addSuppressed(e);
+            }
+        }
+        // Restore the last confirmed state when verification failed or a rejected property changed.
+        if (transactionContext == null) {
+            privateClientInfoUnconfirmed = true;
+        } else {
+            transactionContext.requireClientInfoRestore();
+        }
+    }
+
+    /**
+     * Falls back to the full property list if the driver cannot read an individual property.
+     *
+     * @param name the property to check.
+     * @param failure the setter exception that must remain visible to the caller.
+     * @return the current value, or null if the property is absent.
+     * @throws SQLException if the driver cannot confirm the state.
+     */
+    private String readClientInfoAfterFailure(final String name, final SQLClientInfoException failure) throws SQLException {
+        try {
+            return getDelegateInternal().getClientInfo(name);
+        } catch (final SQLException | AbstractMethodError e) {
+            if (e instanceof SQLException && isDisconnectionException((SQLException) e)) {
+                throw e;
+            }
+            if (e != failure) {
+                failure.addSuppressed(e);
+            }
+        }
+        final Properties current = getDelegateInternal().getClientInfo();
+        if (current == null) {
+            throw new SQLException("Driver did not report client information");
+        }
+        return current.getProperty(name);
+    }
+
+    /**
+     * Gets a client property without enlisting the handle or reading the shared driver session.
+     *
+     * @param name the property name.
+     * @return the last value written by this handle, or null.
+     */
+    String getLocalClientInfo(final String name) {
+        return localClientInfo.get(name);
+    }
+
+    @Override
     public void setReadOnly(final boolean readOnly) throws SQLException {
         checkTransactionContext("set read-only");
         super.setReadOnly(readOnly);
+    }
+
+    @Override
+    public Savepoint setSavepoint() throws SQLException {
+        checkTransactionContext("set a savepoint");
+        return super.setSavepoint();
+    }
+
+    @Override
+    public Savepoint setSavepoint(final String name) throws SQLException {
+        checkTransactionContext("set a savepoint");
+        return super.setSavepoint(name);
     }
 
     /**
@@ -273,6 +525,24 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
     }
 
     /**
+     * Replays a handle's client settings when it borrows a private session again.
+     *
+     * @param connection the newly borrowed connection.
+     * @throws SQLClientInfoException if the driver rejects the settings.
+     */
+    private void restoreLocalClientInfo(final C connection) throws SQLClientInfoException {
+        if (clientInfoReplaced) {
+            final Properties properties = new Properties();
+            properties.putAll(localClientInfo);
+            connection.setClientInfo(properties);
+        } else {
+            for (final Map.Entry<String, String> entry : localClientInfo.entrySet()) {
+                connection.setClientInfo(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+    /**
      * Updates the connection's association with the calling thread's transaction.
      *
      * @param opening whether the handle is being acquired, before any JDBC operation.
@@ -284,6 +554,9 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
             if (!complete && transactionContext.isActive()) {
                 if (transactionContext != transactionRegistry.getActiveTransactionContext()) {
                     throw new SQLException("Connection cannot be used while enlisted in another transaction");
+                }
+                if (transactionContext.isClientInfoRestorePending()) {
+                    transactionContext.retryClientInfoRestore();
                 }
                 return;
             }
@@ -304,13 +577,19 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
         if (current != null && current == transactionContext && current.isTransactionComplete()) {
             throw new SQLException("Cannot rejoin a completed transaction");
         }
-        transactionContext = current;
         C connection = getDelegateInternal();
+        if (transactionContext != null && connection != null && connection == transactionContext.getSharedConnection()) {
+            // A handle keeping the session must shed any properties written by detached siblings.
+            originalClientInfo = transactionContext.restoreClientInfo(this);
+        }
+        transactionContext = current;
         // The shared connection comes from the same pool, so it is of type C.
         @SuppressWarnings("unchecked")
         final C sharedConnection = transactionContext == null ? null : (C) transactionContext.getSharedConnection();
         if (sharedConnection != null) {
             // Return any previous private connection before adopting the transaction's shared connection.
+            originalClientInfo = null;
+            privateClientInfoUnconfirmed = false;
             setDelegate(null);
             if (connection != null && sharedConnection != connection) {
                 try {
@@ -323,9 +602,16 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
             try {
                 // borrow a new connection from the pool
                 connection = pool.borrowObject();
+                if (clientInfoReplaced || !localClientInfo.isEmpty()) {
+                    originalClientInfo = TransactionContext.readClientInfo(connection);
+                    restoreLocalClientInfo(connection);
+                }
                 setDelegate(connection);
             } catch (final Exception e) {
                 transactionContext = null;
+                if (connection != null) {
+                    invalidateConnectionQuietly(connection);
+                }
                 throw new SQLException("Unable to acquire a new connection from the pool", e);
             }
         }
@@ -333,10 +619,16 @@ public class ManagedConnection<C extends Connection> extends DelegatingConnectio
             try {
                 transactionContext.addTransactionContextListener(new CompletionListener());
                 if (sharedConnection != null) {
+                    transactionContext.mergeClientInfo(this, localClientInfo);
                     setDelegate(sharedConnection);
                     isSharedConnection = true;
                 } else {
                     transactionContext.setSharedConnection(connection);
+                    transactionContext.registerClientInfo(this, originalClientInfo, localClientInfo.keySet(), clientInfoReplaced);
+                    if (privateClientInfoUnconfirmed) {
+                        transactionContext.requireClientInfoRestore();
+                        privateClientInfoUnconfirmed = false;
+                    }
                 }
             } catch (final SQLException e) {
                 transactionContext = null;

@@ -23,6 +23,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 import org.apache.commons.pool2.KeyedObjectPool;
 import org.apache.commons.pool2.KeyedPooledObjectFactory;
@@ -79,6 +80,9 @@ public class PoolingConnection extends DelegatingConnection<Connection>
     /** Pool of {@link PreparedStatement}s. and {@link CallableStatement}s */
     private KeyedObjectPool<PStmtKey, DelegatingPreparedStatement> stmtPool;
 
+    /** A driver without catalog or schema lookup cannot safely identify reusable statements. */
+    private volatile boolean contextUnsupported;
+
     private volatile boolean clearStatementPoolOnReturn;
 
     /**
@@ -111,6 +115,10 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      */
     @Override
     public synchronized void close() throws SQLException {
+        if (isClosedInternal()) {
+            return;
+        }
+        setClosedInternal(true);
         try {
             if (stmtPool != null) {
                 final KeyedObjectPool<PStmtKey, DelegatingPreparedStatement> oldPool = stmtPool;
@@ -124,15 +132,7 @@ public class PoolingConnection extends DelegatingConnection<Connection>
                 }
             }
         } finally {
-            try {
-                @SuppressWarnings("resource")
-                final Connection delegateInternal = getDelegateInternal();
-                if (delegateInternal != null) {
-                    delegateInternal.close();
-                }
-            } finally {
-                setClosedInternal(true);
-            }
+            closeInternal();
         }
     }
 
@@ -319,22 +319,35 @@ public class PoolingConnection extends DelegatingConnection<Connection>
         }
     }
 
+    /** Gets the catalog for a pooled statement, bypassing the cache if the driver lacks this feature. */
     private String getCatalogOrNull() {
         try {
-            return getCatalog();
-        } catch (final SQLException ignored) {
-            return null;
+            return getDelegateInternal().getCatalog();
+        } catch (final SQLException e) {
+            if (!Utils.isFeatureNotSupported(e)) {
+                throw new IllegalStateException(e);
+            }
+        } catch (final AbstractMethodError ignored) {
+            // Driver lacks catalog lookup.
         }
+        contextUnsupported = true;
+        return null;
     }
 
+    /** Gets the schema for a pooled statement, bypassing the cache if the driver lacks this feature. */
     private String getSchemaOrNull() {
         try {
-            // A statement prepared after a SQL schema change must use the current session's schema in its key.
             clearCachedSchema();
-            return getSchema();
-        } catch (final SQLException ignored) {
-            return null;
+            return getDelegateInternal().getSchema();
+        } catch (final SQLException e) {
+            if (!Utils.isFeatureNotSupported(e)) {
+                throw new IllegalStateException(e);
+            }
+        } catch (final AbstractMethodError ignored) {
+            // JDBC 4.0 driver.
         }
+        contextUnsupported = true;
+        return null;
     }
 
     /**
@@ -397,7 +410,6 @@ public class PoolingConnection extends DelegatingConnection<Connection>
             throws SQLException {
         @SuppressWarnings("resource")
         final DelegatingPreparedStatement dps = pooledObject.getObject();
-        dps.clearParameters();
         dps.passivate();
     }
 
@@ -406,10 +418,10 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      *
      * @param key
      *            a {@link PStmtKey} for the given arguments
-     * @return A {@link PoolableCallableStatement}
+     * @return A logical callable statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
-    private CallableStatement prepareCall(final PStmtKey key) throws SQLException {
+    private CallableStatement prepareCall(final Supplier<PStmtKey> key) throws SQLException {
         return (CallableStatement) prepareStatement(key);
     }
 
@@ -418,12 +430,12 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      *
      * @param sql
      *            the SQL string used to define the CallableStatement
-     * @return A {@link PoolableCallableStatement}
+     * @return A logical callable statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
     @Override
     public CallableStatement prepareCall(final String sql) throws SQLException {
-        return prepareCall(createKey(sql, StatementType.CALLABLE_STATEMENT));
+        return prepareCall(() -> createKey(sql, StatementType.CALLABLE_STATEMENT));
     }
 
     /**
@@ -435,13 +447,13 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      *            result set type
      * @param resultSetConcurrency
      *            result set concurrency
-     * @return A {@link PoolableCallableStatement}
+     * @return A logical callable statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
     @Override
     public CallableStatement prepareCall(final String sql, final int resultSetType, final int resultSetConcurrency)
             throws SQLException {
-        return prepareCall(createKey(sql, resultSetType, resultSetConcurrency, StatementType.CALLABLE_STATEMENT));
+        return prepareCall(() -> createKey(sql, resultSetType, resultSetConcurrency, StatementType.CALLABLE_STATEMENT));
     }
 
     /**
@@ -455,30 +467,49 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      *            result set concurrency
      * @param resultSetHoldability
      *            result set holdability
-     * @return A {@link PoolableCallableStatement}
+     * @return A logical callable statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
     @Override
     public CallableStatement prepareCall(final String sql, final int resultSetType, final int resultSetConcurrency,
             final int resultSetHoldability) throws SQLException {
-        return prepareCall(createKey(sql, resultSetType, resultSetConcurrency,
+        return prepareCall(() -> createKey(sql, resultSetType, resultSetConcurrency,
                 resultSetHoldability, StatementType.CALLABLE_STATEMENT));
     }
 
     /**
      * Creates or obtains a {@link PreparedStatement} from the pool.
      *
-     * @param key
-     *            a {@link PStmtKey} for the given arguments
-     * @return A {@link PoolablePreparedStatement}
+     * @param keyFactory
+     *            creates a {@link PStmtKey} for the given arguments
+     * @return A logical prepared statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
-    private PreparedStatement prepareStatement(final PStmtKey key) throws SQLException {
+    private PreparedStatement prepareStatement(final Supplier<PStmtKey> keyFactory) throws SQLException {
         if (stmtPool == null) {
             throw new SQLException("Statement pool is null - closed or invalid PoolingConnection.");
         }
+        checkOpen();
+        final PStmtKey key;
         try {
-            return stmtPool.borrowObject(key);
+            key = keyFactory.get();
+        } catch (final IllegalStateException e) {
+            // The protected createKey methods predate checked exceptions on context lookup.
+            if (e.getCause() instanceof SQLException) {
+                throw (SQLException) e.getCause();
+            }
+            throw e;
+        }
+        try {
+            final PreparedStatement borrowed = contextUnsupported ? (PreparedStatement) key.createStatement(getDelegateInternal()) : stmtPool.borrowObject(key);
+            // Only the fresh handle belongs to the caller. The pool can reactivate the delegate after this handle closes.
+            if (borrowed instanceof DelegatingPreparedStatement) {
+                removeTrace((DelegatingPreparedStatement) borrowed);
+            }
+            return key.getStmtType() == StatementType.CALLABLE_STATEMENT
+                    ? new DelegatingCallableStatement(this, (CallableStatement) borrowed) : new DelegatingPreparedStatement(this, borrowed);
+        } catch (final SQLException e) {
+            throw e;
         } catch (final NoSuchElementException e) {
             throw new SQLException("MaxOpenPreparedStatements limit reached", e);
         } catch (final RuntimeException e) {
@@ -493,12 +524,12 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      *
      * @param sql
      *            the SQL string used to define the PreparedStatement
-     * @return A {@link PoolablePreparedStatement}
+     * @return A logical prepared statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
     @Override
     public PreparedStatement prepareStatement(final String sql) throws SQLException {
-        return prepareStatement(createKey(sql));
+        return prepareStatement(() -> createKey(sql));
     }
 
     /*
@@ -509,13 +540,13 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      * @param autoGeneratedKeys
      *            A flag indicating whether auto-generated keys should be returned; one of
      *            {@link Statement#RETURN_GENERATED_KEYS} or {@link Statement#NO_GENERATED_KEYS}.
-     * @return A {@link PoolablePreparedStatement}
+     * @return A logical prepared statement
      * @throws SQLException
      *             Wraps an underlying exception.
      */
     @Override
     public PreparedStatement prepareStatement(final String sql, final int autoGeneratedKeys) throws SQLException {
-        return prepareStatement(createKey(sql, autoGeneratedKeys));
+        return prepareStatement(() -> createKey(sql, autoGeneratedKeys));
     }
 
     /**
@@ -527,13 +558,13 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      *            result set type
      * @param resultSetConcurrency
      *            result set concurrency
-     * @return A {@link PoolablePreparedStatement}
+     * @return A logical prepared statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
     @Override
     public PreparedStatement prepareStatement(final String sql, final int resultSetType, final int resultSetConcurrency)
             throws SQLException {
-        return prepareStatement(createKey(sql, resultSetType, resultSetConcurrency));
+        return prepareStatement(() -> createKey(sql, resultSetType, resultSetConcurrency));
     }
 
     /**
@@ -547,13 +578,13 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      *            result set concurrency
      * @param resultSetHoldability
      *            result set holdability
-     * @return A {@link PoolablePreparedStatement}
+     * @return A logical prepared statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
     @Override
     public PreparedStatement prepareStatement(final String sql, final int resultSetType, final int resultSetConcurrency,
             final int resultSetHoldability) throws SQLException {
-        return prepareStatement(createKey(sql, resultSetType, resultSetConcurrency, resultSetHoldability));
+        return prepareStatement(() -> createKey(sql, resultSetType, resultSetConcurrency, resultSetHoldability));
     }
 
     /**
@@ -564,12 +595,12 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      * @param columnIndexes
      *            An array of column indexes indicating the columns that should be returned from the inserted row or
      *            rows.
-     * @return A {@link PoolablePreparedStatement}
+     * @return A logical prepared statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
     @Override
     public PreparedStatement prepareStatement(final String sql, final int[] columnIndexes) throws SQLException {
-        return prepareStatement(createKey(sql, columnIndexes));
+        return prepareStatement(() -> createKey(sql, columnIndexes));
     }
 
     /**
@@ -579,12 +610,12 @@ public class PoolingConnection extends DelegatingConnection<Connection>
      *            the SQL string used to define the PreparedStatement
      * @param columnNames
      *            column names
-     * @return A {@link PoolablePreparedStatement}
+     * @return A logical prepared statement
      * @throws SQLException Thrown to wrap an underlying exception.
      */
     @Override
     public PreparedStatement prepareStatement(final String sql, final String[] columnNames) throws SQLException {
-        return prepareStatement(createKey(sql, columnNames));
+        return prepareStatement(() -> createKey(sql, columnNames));
     }
 
     /**

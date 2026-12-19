@@ -20,6 +20,7 @@ package org.apache.commons.dbcp2;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertThrowsExactly;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -236,5 +237,46 @@ class Jdbc41BridgeTest extends AbstractDatabaseTest {
             Jdbc41Bridge.setSchema(conn, expected);
             assertEquals(expected, Jdbc41Bridge.getSchema(conn));
         }
+    }
+
+    /** A legacy driver's primitive fallback must distinguish SQL NULL from real zero and false values. */
+    @Test
+    void testGetObjectPrimitiveNulls() throws SQLException {
+        final ResultSet legacy = Mockito.mock(ResultSet.class);
+        Mockito.when(legacy.wasNull()).thenReturn(true);
+        for (final Class<?> type : new Class<?>[] {Byte.class, Short.class, Integer.class, Long.class, Float.class, Double.class, Boolean.class}) {
+            Mockito.when(legacy.getObject(1, type)).thenThrow(AbstractMethodError.class);
+            Mockito.when(legacy.getObject("column", type)).thenThrow(AbstractMethodError.class);
+            assertNull(Jdbc41Bridge.getObject(legacy, 1, type));
+            assertNull(Jdbc41Bridge.getObject(legacy, "column", type));
+        }
+        Mockito.when(legacy.wasNull()).thenReturn(false);
+        assertEquals(0, Jdbc41Bridge.getObject(legacy, 1, Integer.class));
+        assertFalse(Jdbc41Bridge.getObject(legacy, "column", Boolean.class));
+    }
+
+    /** Legacy JDBC drivers may lack automatic closure, result state inspection, and typed getters. */
+    @Test
+    void testLegacyStatementAndResult() throws SQLException {
+        final Statement driver = Mockito.mock(Statement.class);
+        final ResultSet rows = Mockito.mock(ResultSet.class);
+        Mockito.doThrow(AbstractMethodError.class).when(driver).closeOnCompletion();
+        Mockito.when(driver.isCloseOnCompletion()).thenThrow(AbstractMethodError.class);
+        Mockito.when(driver.executeQuery("query")).thenReturn(rows);
+        Mockito.when(rows.isClosed()).thenThrow(AbstractMethodError.class);
+        Mockito.when(rows.getObject("name", String.class)).thenThrow(AbstractMethodError.class);
+        Mockito.when(rows.getString("name")).thenReturn("value");
+        try (Statement statement = new DelegatingStatement(null, driver)) {
+            statement.closeOnCompletion();
+            assertTrue(statement.isCloseOnCompletion());
+            final ResultSet result = statement.executeQuery("query");
+            assertSame(statement, result.getStatement());
+            assertEquals("value", result.getObject("name", String.class));
+            result.close();
+            assertTrue(result.isClosed());
+            assertThrows(SQLException.class, result::getStatement);
+            assertTrue(statement.isClosed());
+        }
+        Mockito.verify(driver).close();
     }
 }

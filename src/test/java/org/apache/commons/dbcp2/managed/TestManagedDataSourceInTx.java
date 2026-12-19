@@ -23,16 +23,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.CallableStatement;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 
 import javax.transaction.Synchronization;
 import javax.transaction.Transaction;
@@ -47,44 +43,6 @@ import org.junit.jupiter.api.function.ThrowingSupplier;
  * Tests ManagedDataSource with an active transaction in progress.
  */
 public class TestManagedDataSourceInTx extends TestManagedDataSource {
-
-    // can't actually test close in a transaction
-    @Override
-    protected void assertBackPointers(final Connection conn, final Statement statement) throws SQLException {
-        assertFalse(conn.isClosed());
-        assertFalse(isClosed(statement));
-
-        assertSame(conn, statement.getConnection(),
-                "statement.getConnection() should return the exact same connection instance that was used to create the statement");
-
-        try (ResultSet resultSet = statement.getResultSet()) {
-            assertFalse(isClosed(resultSet));
-            assertSame(statement, resultSet.getStatement(),
-                    "resultSet.getStatement() should return the exact same statement instance that was used to create the result set");
-
-            try (ResultSet executeResultSet = statement.executeQuery("select * from dual")) {
-                assertFalse(isClosed(executeResultSet));
-                assertSame(statement, executeResultSet.getStatement(),
-                        "resultSet.getStatement() should return the exact same statement instance that was used to create the result set");
-            }
-
-            try (ResultSet keysResultSet = statement.getGeneratedKeys()) {
-                assertFalse(isClosed(keysResultSet));
-                assertSame(statement, keysResultSet.getStatement(),
-                        "resultSet.getStatement() should return the exact same statement instance that was used to create the result set");
-            }
-            if (statement instanceof PreparedStatement) {
-                final PreparedStatement preparedStatement = (PreparedStatement) statement;
-                try (ResultSet preparedResultSet = preparedStatement.executeQuery()) {
-                    assertFalse(isClosed(preparedResultSet));
-                    assertSame(statement, preparedResultSet.getStatement(),
-                            "resultSet.getStatement() should return the exact same statement instance that was used to create the result set");
-                }
-            }
-
-            resultSet.getStatement().getConnection().close();
-        }
-    }
 
     @Override
     @BeforeEach

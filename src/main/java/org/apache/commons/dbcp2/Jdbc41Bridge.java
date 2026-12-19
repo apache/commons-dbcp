@@ -176,25 +176,25 @@ public class Jdbc41Bridge {
             }
             // Numbers
             if (type == Integer.class) {
-                return (T) Integer.valueOf(resultSet.getInt(columnIndex));
+                return (T) nullIfWasNull(resultSet, resultSet.getInt(columnIndex));
             }
             if (type == Long.class) {
-                return (T) Long.valueOf(resultSet.getLong(columnIndex));
+                return (T) nullIfWasNull(resultSet, resultSet.getLong(columnIndex));
             }
             if (type == Double.class) {
-                return (T) Double.valueOf(resultSet.getDouble(columnIndex));
+                return (T) nullIfWasNull(resultSet, resultSet.getDouble(columnIndex));
             }
             if (type == Float.class) {
-                return (T) Float.valueOf(resultSet.getFloat(columnIndex));
+                return (T) nullIfWasNull(resultSet, resultSet.getFloat(columnIndex));
             }
             if (type == Short.class) {
-                return (T) Short.valueOf(resultSet.getShort(columnIndex));
+                return (T) nullIfWasNull(resultSet, resultSet.getShort(columnIndex));
             }
             if (type == BigDecimal.class) {
                 return (T) resultSet.getBigDecimal(columnIndex);
             }
             if (type == Byte.class) {
-                return (T) Byte.valueOf(resultSet.getByte(columnIndex));
+                return (T) nullIfWasNull(resultSet, resultSet.getByte(columnIndex));
             }
             // Dates
             if (type == Date.class) {
@@ -218,7 +218,7 @@ public class Jdbc41Bridge {
                 return (T) resultSet.getObject(columnIndex);
             }
             if (type == Boolean.class) {
-                return (T) Boolean.valueOf(resultSet.getBoolean(columnIndex));
+                return (T) nullIfWasNull(resultSet, resultSet.getBoolean(columnIndex));
             }
             if (type == Array.class) {
                 return (T) resultSet.getArray(columnIndex);
@@ -267,27 +267,30 @@ public class Jdbc41Bridge {
         try {
             return resultSet.getObject(columnLabel, type);
         } catch (final AbstractMethodError e) {
+            if (type == String.class) {
+                return (T) resultSet.getString(columnLabel);
+            }
             // Numbers
             if (type == Integer.class) {
-                return (T) Integer.valueOf(resultSet.getInt(columnLabel));
+                return (T) nullIfWasNull(resultSet, resultSet.getInt(columnLabel));
             }
             if (type == Long.class) {
-                return (T) Long.valueOf(resultSet.getLong(columnLabel));
+                return (T) nullIfWasNull(resultSet, resultSet.getLong(columnLabel));
             }
             if (type == Double.class) {
-                return (T) Double.valueOf(resultSet.getDouble(columnLabel));
+                return (T) nullIfWasNull(resultSet, resultSet.getDouble(columnLabel));
             }
             if (type == Float.class) {
-                return (T) Float.valueOf(resultSet.getFloat(columnLabel));
+                return (T) nullIfWasNull(resultSet, resultSet.getFloat(columnLabel));
             }
             if (type == Short.class) {
-                return (T) Short.valueOf(resultSet.getShort(columnLabel));
+                return (T) nullIfWasNull(resultSet, resultSet.getShort(columnLabel));
             }
             if (type == BigDecimal.class) {
                 return (T) resultSet.getBigDecimal(columnLabel);
             }
             if (type == Byte.class) {
-                return (T) Byte.valueOf(resultSet.getByte(columnLabel));
+                return (T) nullIfWasNull(resultSet, resultSet.getByte(columnLabel));
             }
             // Dates
             if (type == Date.class) {
@@ -311,7 +314,7 @@ public class Jdbc41Bridge {
                 return (T) resultSet.getObject(columnLabel);
             }
             if (type == Boolean.class) {
-                return (T) Boolean.valueOf(resultSet.getBoolean(columnLabel));
+                return (T) nullIfWasNull(resultSet, resultSet.getBoolean(columnLabel));
             }
             if (type == Array.class) {
                 return (T) resultSet.getArray(columnLabel);
@@ -439,6 +442,11 @@ public class Jdbc41Bridge {
             }
             return false;
         }
+    }
+
+    /** Preserves SQL NULL when a legacy driver exposes the column through a primitive getter. */
+    private static Object nullIfWasNull(final ResultSet resultSet, final Object value) throws SQLException {
+        return resultSet.wasNull() ? null : value;
     }
 
     /**

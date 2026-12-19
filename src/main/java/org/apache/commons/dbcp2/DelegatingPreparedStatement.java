@@ -41,6 +41,8 @@ import java.util.Calendar;
 import java.util.List;
 import java.util.Objects;
 
+import org.apache.commons.pool2.KeyedObjectPool;
+
 /**
  * A base delegating implementation of {@link PreparedStatement}.
  *
@@ -57,6 +59,69 @@ import java.util.Objects;
  * @since 2.0
  */
 public class DelegatingPreparedStatement extends DelegatingStatement implements PreparedStatement {
+
+    /** Returns a reusable statement or destroys one that can no longer be reset safely. */
+    static <K, S extends DelegatingPreparedStatement> void returnToPool(final KeyedObjectPool<K, S> pool, final K key, final S statement)
+            throws SQLException {
+        if (statement.isClosedInternal()) {
+            return;
+        }
+        try {
+            if (statement.mustDiscard(key) || statement.isInvalid()) {
+                try {
+                    statement.closeTracedResources();
+                } finally {
+                    pool.invalidateObject(key, statement);
+                }
+            } else {
+                pool.returnObject(key, statement);
+                // Commons Pool destroys a failed return and can swallow the passivation exception.
+                final DelegatingPreparedStatement returned = statement;
+                if (returned.resetFailure != null) {
+                    throw returned.resetFailure;
+                }
+            }
+        } catch (final SQLException | RuntimeException e) {
+            throw e;
+        } catch (final Exception e) {
+            throw new SQLException("Cannot return statement to pool", e);
+        }
+    }
+
+    /**
+     * Tests whether a driver failure invalidates the statement or its connection.
+     *
+     * @param e the driver failure.
+     * @return whether the statement is unusable.
+     */
+    static boolean isInvalidatingException(final SQLException e) {
+        return "26000".equals(e.getSQLState()) || DelegatingConnection.isDisconnectionException(e);
+    }
+
+    /** Error awaiting delivery while the connection dispatches its own failure. */
+    private SQLException pendingError;
+
+    /** A listener may close this statement while its invalidation is being dispatched. */
+    private boolean notifyingError;
+    private boolean closeEventPending;
+
+    /** Fatal reset error retained on a discarded statement for the enclosing logical close. */
+    private SQLException resetFailure;
+
+    /** Whether the driver has invalidated the statement. */
+    private volatile boolean invalid;
+
+    /** Whether this statement is activated by a statement pool. */
+    private volatile boolean pooled;
+
+    /** Original fetch size to restore on return. */
+    private Integer originalFetchSize;
+
+    /** Original fetch direction to restore on return. */
+    private Integer originalFetchDirection;
+
+    /** Original maximum field size to restore on return. */
+    private Integer originalMaxFieldSize;
 
     /** Whether this statement may still have a batch queued on the driver. */
     private volatile boolean batchAdded;
@@ -81,6 +146,13 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
      */
     public DelegatingPreparedStatement(final DelegatingConnection<?> connection, final PreparedStatement statement) {
         super(connection, statement);
+    }
+
+    @Override
+    public void activate() throws SQLException {
+        pooled = true;
+        resetResults(true);
+        super.activate();
     }
 
     @Override
@@ -131,12 +203,36 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
     }
 
     @Override
+    public synchronized void close() throws SQLException {
+        if (!isClosedInternal()) {
+            final DelegatingConnection<?> parent = getConnectionInternal();
+            try {
+                super.close();
+            } catch (final SQLException e) {
+                if (!invalid && parent != null) {
+                    parent.onStatementEvent(this, e);
+                }
+                throw e;
+            }
+            if (parent != null) {
+                if (notifyingError) {
+                    closeEventPending = true;
+                } else {
+                    // A connection error listener can destroy the pool before handleException returns.
+                    notifyPendingError(parent);
+                    parent.onStatementEvent(this, null);
+                }
+            }
+        }
+    }
+
+    @Override
     public boolean execute() throws SQLException {
         checkOpenForExecution();
         try {
-            return getDelegatePreparedStatement().execute();
+            return recordExecution(getDelegatePreparedStatement().execute());
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return false;
         }
     }
@@ -148,31 +244,29 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
     public long executeLargeUpdate() throws SQLException {
         checkOpenForExecution();
         try {
-            return getDelegatePreparedStatement().executeLargeUpdate();
+            final long count = getDelegatePreparedStatement().executeLargeUpdate();
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
     }
 
     @Override
     public ResultSet executeQuery() throws SQLException {
-        checkOpenForExecution();
-        try {
-            return DelegatingResultSet.wrapResultSet(this, getDelegatePreparedStatement().executeQuery());
-        } catch (final SQLException e) {
-            handleException(e);
-            throw new AssertionError();
-        }
+        return executeQueryInternal(getDelegatePreparedStatement(), PreparedStatement::executeQuery);
     }
 
     @Override
     public int executeUpdate() throws SQLException {
         checkOpenForExecution();
         try {
-            return getDelegatePreparedStatement().executeUpdate();
+            final int count = getDelegatePreparedStatement().executeUpdate();
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
     }
@@ -217,6 +311,71 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
         }
     }
 
+    @Override
+    protected void handleException(final SQLException e) throws SQLException {
+        if (!isClosedInternal() && !invalid && (isInvalidatingException(e) || isDriverStatementClosed())) {
+            final DelegatingConnection<?> parent;
+            synchronized (this) {
+                invalid = true;
+                parent = getConnectionInternal();
+                pendingError = e;
+            }
+            // Classify a fatal connection failure before a listener can detach the statement by closing it.
+            try {
+                super.handleException(e);
+            } finally {
+                notifyPendingError(parent);
+            }
+        } else {
+            super.handleException(e);
+        }
+    }
+
+    /**
+     * Sends an invalidation once, including when a connection listener reenters close.
+     *
+     * @param parent the connection that owned the statement at the time of failure.
+     */
+    private void notifyPendingError(final DelegatingConnection<?> parent) {
+        final SQLException error;
+        synchronized (this) {
+            error = pendingError;
+            pendingError = null;
+            if (error == null || parent == null) {
+                return;
+            }
+            notifyingError = true;
+        }
+        try {
+            parent.onStatementEvent(this, error);
+        } finally {
+            final boolean notifyClose;
+            synchronized (this) {
+                notifyingError = false;
+                notifyClose = closeEventPending;
+                closeEventPending = false;
+            }
+            if (notifyClose) {
+                parent.onStatementEvent(this, null);
+            }
+        }
+    }
+
+    /** Tests for driver invalidation without replacing the original exception with a diagnostic failure. */
+    private boolean isDriverStatementClosed() {
+        try {
+            final Statement driver = getInnermostDelegateInternal();
+            return driver != null && driver.isClosed();
+        } catch (final SQLException | RuntimeException | AbstractMethodError ignored) {
+            return false;
+        }
+    }
+
+    /** Tests whether the statement must be discarded after a driver failure. */
+    boolean isInvalid() {
+        return invalid;
+    }
+
     /**
      * Detaches this statement and closes its results before the pool reuses or destroys the delegate.
      *
@@ -241,13 +400,26 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
     }
 
     /**
-     * Clears pending batches and restores the original row limit and query timeout before returning to the pool.
+     * Clears pending batches and restores the original statement settings before returning to the pool.
      * A failure to reset the statement prevents it from being reused.
      *
      * @throws SQLException if closing a traced resource or resetting the statement fails.
      */
     protected void prepareToReturn() throws SQLException {
-        closeTracedResources();
+        try {
+            closeTracedResources();
+            resetStatement();
+        } catch (final SQLException e) {
+            if (isInvalidatingException(e) || isDriverStatementClosed()) {
+                resetFailure = e;
+            }
+            throw e;
+        }
+    }
+
+    /** Restores driver settings after detaching this statement from its connection. */
+    private void resetStatement() throws SQLException {
+        getDelegatePreparedStatement().clearParameters();
         // DBCP-372: Some drivers reject clearBatch() during connection cleanup. Only call it for a pending batch.
         if (batchAdded) {
             getDelegatePreparedStatement().clearBatch();
@@ -259,6 +431,18 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
         } else if (originalLargeMaxRows != null) {
             getDelegatePreparedStatement().setLargeMaxRows(originalLargeMaxRows);
             originalLargeMaxRows = null;
+        }
+        if (originalFetchSize != null) {
+            getDelegatePreparedStatement().setFetchSize(originalFetchSize);
+            originalFetchSize = null;
+        }
+        if (originalFetchDirection != null) {
+            getDelegatePreparedStatement().setFetchDirection(originalFetchDirection);
+            originalFetchDirection = null;
+        }
+        if (originalMaxFieldSize != null) {
+            getDelegatePreparedStatement().setMaxFieldSize(originalMaxFieldSize);
+            originalMaxFieldSize = null;
         }
         if (originalQueryTimeout != null) {
             getDelegatePreparedStatement().setQueryTimeout(originalQueryTimeout);
@@ -500,13 +684,30 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
      */
     @Override
     public void setDelegate(final Statement statement) {
-        if (getDelegateInternal() != statement) {
+        final Statement current = getDelegateInternal();
+        if (current != statement) {
+            // A direct PoolingConnection handle must keep its pool association when the caller replaces the driver statement.
+            if (getConnectionInternal() instanceof PoolingConnection && current instanceof DelegatingPreparedStatement
+                    && ((DelegatingPreparedStatement) current).pooled) {
+                final DelegatingPreparedStatement pooledStatement = (DelegatingPreparedStatement) current;
+                if (pooledStatement.getDelegateInternal() == statement) {
+                    return;
+                }
+                pooledStatement.setDelegate(statement);
+                resetDelegateState();
+            } else {
+                super.setDelegate(statement);
+            }
             batchAdded = false;
+            invalid = false;
+            resetFailure = null;
+            originalFetchDirection = null;
+            originalFetchSize = null;
+            originalMaxFieldSize = null;
             originalLargeMaxRows = null;
             originalMaxRows = null;
             originalQueryTimeout = null;
         }
-        super.setDelegate(statement);
     }
 
     @Override
@@ -517,6 +718,44 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
         } catch (final SQLException e) {
             handleException(e);
         }
+    }
+
+    /**
+     * Reads an original value for pool return. If only the setter is supported, allow the change and discard the statement on return.
+     *
+     * @param getter the driver's setting getter.
+     * @return the original value, or null if it is unavailable.
+     * @throws SQLException if reading the setting fails for another reason.
+     */
+    private Integer readOriginalSetting(final Utils.CheckedFunction<Statement, Integer, SQLException> getter) throws SQLException {
+        checkOpen();
+        try {
+            return getter.apply(getDelegateInternal());
+        } catch (final SQLException e) {
+            if (!Utils.isFeatureNotSupported(e)) {
+                handleException(e);
+            }
+        } catch (final AbstractMethodError ignored) {
+            // Driver lacks the getter.
+        }
+        discardOnReturn();
+        return null;
+    }
+
+    @Override
+    public void setFetchDirection(final int direction) throws SQLException {
+        if (pooled && originalFetchDirection == null) {
+            originalFetchDirection = readOriginalSetting(Statement::getFetchDirection);
+        }
+        super.setFetchDirection(direction);
+    }
+
+    @Override
+    public void setFetchSize(final int rows) throws SQLException {
+        if (pooled && originalFetchSize == null) {
+            originalFetchSize = readOriginalSetting(Statement::getFetchSize);
+        }
+        super.setFetchSize(rows);
     }
 
     @Override
@@ -547,6 +786,14 @@ public class DelegatingPreparedStatement extends DelegatingStatement implements 
         } catch (final SQLException e) {
             handleException(e);
         }
+    }
+
+    @Override
+    public void setMaxFieldSize(final int max) throws SQLException {
+        if (pooled && originalMaxFieldSize == null) {
+            originalMaxFieldSize = readOriginalSetting(Statement::getMaxFieldSize);
+        }
+        super.setMaxFieldSize(max);
     }
 
     @Override

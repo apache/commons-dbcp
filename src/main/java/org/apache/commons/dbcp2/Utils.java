@@ -18,6 +18,8 @@ package org.apache.commons.dbcp2;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.text.MessageFormat;
 import java.time.Duration;
@@ -347,6 +349,18 @@ public final class Utils {
 
     static boolean isEmpty(final Collection<?> collection) {
         return collection == null || collection.isEmpty();
+    }
+
+    /**
+     * Tests whether a driver reports an unsupported JDBC feature by exception type or SQLState, without a connection failure.
+     *
+     * @param exception the driver exception.
+     * @return whether the operation is unsupported.
+     * @since 2.15.0
+     */
+    public static boolean isFeatureNotSupported(final SQLException exception) {
+        return (exception instanceof SQLFeatureNotSupportedException || "0A000".equals(exception.getSQLState()))
+                && !DelegatingConnection.isDisconnectionException(exception);
     }
 
     static boolean isSecurityEnabled() {

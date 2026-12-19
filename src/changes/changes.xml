@@ -99,6 +99,20 @@ The <action> type attribute can be add,update,fix,remove.
       <action type="fix" dev="ggregory" due-to="Gary Gregory">Clear pending callable statement batches before reuse and discard pooled calls after a BatchUpdateException.</action>
       <action type="fix" dev="ggregory" due-to="Gary Gregory">Restore the original row limit when returning pooled prepared and callable statements, including limits set through setLargeMaxRows().</action>
       <action type="fix" dev="ggregory" due-to="Gary Gregory">Use the current session schema when restoring the configured default schema and selecting pooled statements after SQL schema changes.</action>
+      <action type="fix">Prevent pooled statements from exposing a previous execution's results, generated keys, or update counts. Restore fetch settings and maximum field size on return or discard statements when the original settings are unavailable.</action>
+      <action type="fix">Honor closeOnCompletion() across re-execution, delegate replacement, and multiple results, including an initial update count. Preserve generated keys and retained cursors when advancing past update counts.</action>
+      <action type="fix">Roll back unfinished work and restore auto-commit, read-only mode, and transaction isolation when closing a DriverAdapterCPDS connection handle.</action>
+      <action type="fix">Notify DriverAdapterCPDS listeners of statement invalidation before logical statement closure, including during synchronous pool destruction. Continue notifying listeners if a callback fails. Discard connections lost during state checks, statement preparation, reset, or validation cleanup.</action>
+      <action type="fix">Revoke the previous DriverAdapterCPDS logical connection when a pool manager requests another handle. Prevent recursive or duplicate returns.</action>
+      <action type="fix">Reject managed savepoint creation and rollback during distributed transactions and close statements and result sets when their managed connection handle closes.</action>
+      <action type="fix">Refresh the cached schema after SQL execution even without a configured default schema. Restore the original client properties on logical close and preserve shared values when managed handles join a transaction.</action>
+      <action type="fix">Preserve scale and length arguments in DelegatingResultSet, reject reads and updates on closed results including empty generated keys, and preserve SQL NULL in legacy typed getObject() conversions.</action>
+      <action type="fix">Preserve generated keys from partially successful batches and close previous results after failed re-execution or closing all retained results.</action>
+      <action type="fix">Give each PoolingConnection statement borrower a distinct logical handle and bypass statement caching when the driver cannot report the schema or catalog.</action>
+      <action type="fix">Restore the original session schema on return when no default is configured. Allow checkout when the driver reports unsupported schema lookup through SQLState 0A000.</action>
+      <action type="fix">Release statements and results after a fatal connection error and report fatal statement reset errors to callers and listeners.</action>
+      <action type="fix">Enlist managed cursor writes in the current transaction, reject writes through detached cursors, and preserve client properties when transaction checks reject an update.</action>
+      <action type="fix">Preserve managed client properties when switching sessions and when a driver rejects all or part of a bulk client information update.</action>
       <!-- ADD -->
       <action type="add" dev="ggregory" due-to="Gary Gregory">Add DriverAdapterCPDS.exportPasswordAsRefAddr to optionally omit the password address from JNDI References. Password export remains enabled by default for compatibility; the setting survives JNDI lookup and Java serialization.</action>
       <action type="add" dev="ggregory" due-to="Gary Gregory">Add PoolingDriver.Builder and PoolingDriver.builder() to configure delegate access when creating drivers, preserving the existing permissive default.</action>

@@ -157,7 +157,7 @@ class TestConcurrentStatementClose extends AbstractDatabaseTest {
                 assertTrue(connection.getTrace().isEmpty());
                 statement.close();
                 assertEquals(1, statementCloses.get());
-                assertNull(traced.getStatement());
+                assertThrows(SQLException.class, traced::getStatement);
             } finally {
                 release.countDown();
             }

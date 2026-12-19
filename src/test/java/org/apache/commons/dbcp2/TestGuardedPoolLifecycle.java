@@ -141,8 +141,8 @@ class TestGuardedPoolLifecycle {
             final GenericKeyedObjectPool<PStmtKey, DelegatingPreparedStatement> pool = new GenericKeyedObjectPool<>(connection);
             connection.setStatementPool(pool);
             final PreparedStatement statement = callable ? connection.prepareCall("SELECT 1") : connection.prepareStatement("SELECT 1");
-            final DelegatingStatement inner = (DelegatingStatement) ((DelegatingStatement) statement).getDelegateInternal();
-            final PreparedStatement raw = (PreparedStatement) inner.getDelegateInternal();
+            // A fresh logical handle wraps the pooled statement. Verify disposal of the actual driver statement.
+            final PreparedStatement raw = (PreparedStatement) ((DelegatingStatement) statement).getInnermostDelegateInternal();
             statement.close();
             assertFalse(raw.isClosed());
             pool.clear();
