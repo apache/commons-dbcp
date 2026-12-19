@@ -128,8 +128,12 @@ public class PoolableConnectionFactory implements PooledObjectFactory<PoolableCo
         if (defaultCatalog != null && !defaultCatalog.equals(poolableConnection.getCatalog())) {
             poolableConnection.setCatalog(defaultCatalog);
         }
-        if (defaultSchema != null && !defaultSchema.equals(Jdbc41Bridge.getSchema(poolableConnection))) {
-            Jdbc41Bridge.setSchema(poolableConnection, defaultSchema);
+        if (defaultSchema != null) {
+            // A previous borrower may have changed the session schema through SQL.
+            poolableConnection.clearCachedSchema();
+            if (!defaultSchema.equals(Jdbc41Bridge.getSchema(poolableConnection))) {
+                Jdbc41Bridge.setSchema(poolableConnection, defaultSchema);
+            }
         }
         poolableConnection.setDefaultQueryTimeout(defaultQueryTimeoutDuration);
     }

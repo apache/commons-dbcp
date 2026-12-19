@@ -64,6 +64,8 @@ public class TestAbandonedBasicDataSource extends TestBasicDataSource {
         assertAndReset(conn);
         ps.executeUpdate();
         assertAndReset(conn);
+        ps.executeLargeUpdate();
+        assertAndReset(conn);
     }
 
     /**

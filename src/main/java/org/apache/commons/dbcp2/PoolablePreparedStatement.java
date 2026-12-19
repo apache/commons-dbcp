@@ -47,8 +47,6 @@ public class PoolablePreparedStatement<K> extends DelegatingPreparedStatement {
      */
     private final K key;
 
-    private volatile boolean batchAdded;
-
     /**
      * Constructs a new instance.
      *
@@ -80,24 +78,6 @@ public class PoolablePreparedStatement<K> extends DelegatingPreparedStatement {
     }
 
     /**
-     * Add batch.
-     */
-    @Override
-    public void addBatch() throws SQLException {
-        super.addBatch();
-        batchAdded = true;
-    }
-
-    /**
-     * Clear Batch.
-     */
-    @Override
-    public void clearBatch() throws SQLException {
-        batchAdded = false;
-        super.clearBatch();
-    }
-
-    /**
      * Return me to my pool.
      */
     @Override
@@ -125,12 +105,19 @@ public class PoolablePreparedStatement<K> extends DelegatingPreparedStatement {
 
     @Override
     public void passivate() throws SQLException {
-        // DBCP-372. clearBatch will throw an exception if called when the
-        // connection is marked as closed.
-        if (batchAdded) {
-            clearBatch();
-        }
         prepareToReturn();
+    }
+
+    @Override
+    public void setLargeMaxRows(final long max) throws SQLException {
+        cacheOriginalMaxRows(true);
+        super.setLargeMaxRows(max);
+    }
+
+    @Override
+    public void setMaxRows(final int max) throws SQLException {
+        cacheOriginalMaxRows(false);
+        super.setMaxRows(max);
     }
 
     /**

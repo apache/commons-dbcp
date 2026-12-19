@@ -16,9 +16,11 @@
  */
 package org.apache.commons.dbcp2;
 
+import java.sql.BatchUpdateException;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 
 import org.apache.commons.pool2.KeyedObjectPool;
 
@@ -34,6 +36,9 @@ import org.apache.commons.pool2.KeyedObjectPool;
  * @since 2.0
  */
 public class PoolableCallableStatement extends DelegatingCallableStatement {
+
+    /** The server may have discarded the prepared call even if the driver still reports it as open. */
+    private volatile boolean batchFailed;
 
     /**
      * The {@link KeyedObjectPool} from which this CallableStatement was obtained.
@@ -83,20 +88,38 @@ public class PoolableCallableStatement extends DelegatingCallableStatement {
     }
 
     /**
-     * Returns the CallableStatement to the pool. If {@link #isClosed()} returns true, this is a no-op.
+     * Returns the CallableStatement to the pool or invalidates it after a {@link BatchUpdateException}.
+     * If {@link #isClosed()} returns true, this is a no-op.
      */
     @Override
     public void close() throws SQLException {
         // calling close twice should have no effect
         if (!isClosed()) {
             try {
-                pool.returnObject(key, this);
+                if (batchFailed) {
+                    // Some drivers accept clearBatch() even after the server has invalidated the statement.
+                    try {
+                        closeTracedResources();
+                    } finally {
+                        pool.invalidateObject(key, this);
+                    }
+                } else {
+                    pool.returnObject(key, this);
+                }
             } catch (final SQLException | RuntimeException e) {
                 throw e;
             } catch (final Exception e) {
                 throw new SQLException("Cannot close CallableStatement (return to pool failed)", e);
             }
         }
+    }
+
+    @Override
+    protected void handleException(final SQLException e) throws SQLException {
+        if (e instanceof BatchUpdateException) {
+            batchFailed = true;
+        }
+        super.handleException(e);
     }
 
     /**
@@ -108,6 +131,26 @@ public class PoolableCallableStatement extends DelegatingCallableStatement {
     @Override
     public void passivate() throws SQLException {
         prepareToReturn();
+    }
+
+    @Override
+    public void setDelegate(final Statement statement) {
+        if (getDelegateInternal() != statement) {
+            batchFailed = false;
+        }
+        super.setDelegate(statement);
+    }
+
+    @Override
+    public void setLargeMaxRows(final long max) throws SQLException {
+        cacheOriginalMaxRows(true);
+        super.setLargeMaxRows(max);
+    }
+
+    @Override
+    public void setMaxRows(final int max) throws SQLException {
+        cacheOriginalMaxRows(false);
+        super.setMaxRows(max);
     }
 
     /**
