@@ -663,4 +663,37 @@ class TestConcurrentConnectionClose extends AbstractDatabaseTest {
             }
         }
     }
+
+    /** An explicit close racing a pool manager's replacement must never return the new borrower's session. */
+    @Test
+    void testCpdsConcurrentHandleReplacement() throws Exception {
+        final DriverAdapterCPDS cpds = new DriverAdapterCPDS();
+        database.configure(cpds, database.newUrl());
+        final PooledConnection pooled = cpds.getPooledConnection();
+        final CloseGates gates = new CloseGates(false);
+        final AtomicReference<Connection> replacement = new AtomicReference<>();
+        try (Connection first = pooled.getConnection()) {
+            final CleanupTrace trace = new CleanupTrace((DelegatingConnection<?>) first, gates, false);
+            try (ConcurrentCloseTestSupport.Task checkout = new ConcurrentCloseTestSupport.Task(() -> replacement.set(pooled.getConnection()))) {
+                await(gates.cleanupEntered);
+                try (CloseTask close = new CloseTask(first)) {
+                    try {
+                        close.awaitWaiting(trace);
+                    } finally {
+                        gates.release();
+                    }
+                    checkout.awaitSuccess();
+                    assertNull(close.awaitCompletion());
+                }
+            }
+            try (Connection next = replacement.get()) {
+                assertTrue(first.isClosed());
+                assertEquals(1, trace.calls.get());
+                assertTrue(next.isValid(1));
+            }
+        } finally {
+            gates.release();
+            pooled.close();
+        }
+    }
 }

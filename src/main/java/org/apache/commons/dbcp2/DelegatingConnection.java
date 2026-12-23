@@ -27,6 +27,8 @@ import java.sql.NClob;
 import java.sql.PreparedStatement;
 import java.sql.SQLClientInfoException;
 import java.sql.SQLException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLRecoverableException;
 import java.sql.SQLWarning;
 import java.sql.SQLXML;
 import java.sql.Savepoint;
@@ -34,11 +36,17 @@ import java.sql.Statement;
 import java.sql.Struct;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 import org.apache.commons.dbcp2.managed.ManagedConnection;
@@ -67,9 +75,6 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
     /** Marks a detached connection without allocating a new token on close. */
     private static final Object DETACHED = new Object();
 
-    private static final Map<String, ClientInfoStatus> EMPTY_FAILED_PROPERTIES = Collections
-            .<String, ClientInfoStatus>emptyMap();
-
     /** My delegate {@link Connection}. */
     private volatile C connection;
 
@@ -78,10 +83,24 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
 
     private volatile boolean closed;
     private volatile boolean cacheState = true;
+
+    /** Only the wrapper responsible for returning the physical session needs a snapshot. */
+    private final boolean restoreClientInfo;
+
+    /** Client properties before the first write, including properties set by the connection factory. */
+    private volatile Properties initialClientInfo;
+
     private Boolean cachedAutoCommit;
     private Boolean cachedReadOnly;
     private String cachedCatalog;
     private String cachedSchema;
+
+    /** Schema of the session before the application borrowed it, possibly null. */
+    private String initialSchema;
+
+    /** Publishes the captured schema to the thread returning the session to the pool. */
+    private volatile boolean schemaCaptured;
+
     private Duration defaultQueryTimeoutDuration;
 
     /**
@@ -90,7 +109,19 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
      * @param connection The {@link Connection} to delegate all calls to, may be null (see {@link ManagedConnection}).
      */
     public DelegatingConnection(final C connection) {
+        this(connection, false);
+    }
+
+    /**
+     * Creates a wrapper that can restore the physical session's client properties on pool return.
+     *
+     * @param connection the connection to wrap.
+     * @param restoreClientInfo whether this wrapper is responsible for restoring the session's client properties.
+     * @since 2.15.0
+     */
+    protected DelegatingConnection(final C connection, final boolean restoreClientInfo) {
         this.connection = connection;
+        this.restoreClientInfo = restoreClientInfo;
     }
 
     @Override
@@ -141,6 +172,46 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
         }
     }
 
+    /**
+     * Saves the current schema for restoration after a logical close, including changes made through SQL.
+     *
+     * @throws SQLException if reading the session fails.
+     * @since 2.15.0
+     */
+    protected final void captureSchema() throws SQLException {
+        clearCachedSchema();
+        try {
+            initialSchema = connection.getSchema();
+            schemaCaptured = true;
+        } catch (final SQLException e) {
+            if (!Utils.isFeatureNotSupported(e)) {
+                throw e;
+            }
+            schemaCaptured = false;
+        } catch (final AbstractMethodError ignored) {
+            schemaCaptured = false;
+        }
+    }
+
+    /**
+     * Restores the schema captured at checkout before another borrower can use the session.
+     *
+     * @throws SQLException if the driver cannot restore the original schema.
+     * @since 2.15.0
+     */
+    protected final void restoreSchema() throws SQLException {
+        if (schemaCaptured) {
+            clearCachedSchema();
+            if (!Objects.equals(initialSchema, connection.getSchema())) {
+                connection.setSchema(initialSchema);
+                if (!Objects.equals(initialSchema, connection.getSchema())) {
+                    throw new SQLException("Unable to restore the original schema.");
+                }
+            }
+            schemaCaptured = false;
+        }
+    }
+
     /** Clears the schema cached by each wrapper after possible schema changes outside {@link #setSchema(String)}. */
     final void clearCachedSchema() {
         cachedSchema = null;
@@ -161,6 +232,58 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
         cachedCatalog = null;
         if (connection instanceof DelegatingConnection) {
             ((DelegatingConnection<?>) connection).clearCachedState();
+        }
+    }
+
+    /**
+     * Saves the session's client properties before a write, which can succeed partially.
+     *
+     * @throws SQLException if the driver cannot read the session.
+     * @since 2.15.0
+     */
+    protected void captureClientInfo() throws SQLException {
+        if (restoreClientInfo && initialClientInfo == null) {
+            final Properties snapshot = new Properties();
+            final Properties current = readClientInfo();
+            if (current != null) {
+                current.stringPropertyNames().forEach(name -> snapshot.setProperty(name, current.getProperty(name)));
+            }
+            initialClientInfo = snapshot;
+        }
+    }
+
+    /**
+     * Reads the current properties without requiring a driver to support client info discovery.
+     *
+     * @return the current properties or null if the driver cannot report them.
+     * @throws SQLException if reading the session fails.
+     */
+    private Properties readClientInfo() throws SQLException {
+        try {
+            return connection.getClientInfo();
+        } catch (final SQLException e) {
+            if (!Utils.isFeatureNotSupported(e)) {
+                throw handleExceptionNoThrow(e);
+            }
+        } catch (final AbstractMethodError ignored) {
+            // A driver without client info discovery can still accept a write.
+        }
+        return null;
+    }
+
+    /**
+     * Restores the original client information before a physical connection is reused.
+     *
+     * @throws SQLException if the driver cannot restore the properties.
+     * @since 2.15.0
+     */
+    protected final void clearClientInfo() throws SQLException {
+        final Properties original = initialClientInfo;
+        if (original != null) {
+            if (!original.equals(readClientInfo())) {
+                connection.setClientInfo(original);
+            }
+            initialClientInfo = null;
         }
     }
 
@@ -662,7 +785,12 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
 
     @Override
     public boolean isClosed() throws SQLException {
-        return closed || connection == null || connection.isClosed();
+        try {
+            return closed || connection == null || connection.isClosed();
+        } catch (final SQLException e) {
+            handleException(e);
+            return true;
+        }
     }
 
     /**
@@ -672,6 +800,41 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
      */
     protected boolean isClosedInternal() {
         return closed;
+    }
+
+    /**
+     * Tests whether a JDBC exception chain indicates loss of the physical connection.
+     *
+     * @param exception the exception reported by the driver.
+     * @return whether a connection error occurred.
+     * @since 2.15.0
+     */
+    protected static boolean isDisconnectionException(final SQLException exception) {
+        // A pool can wrap an SQLException as a cause. Either chain can contain cycles.
+        final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Deque<Throwable> pending = new ArrayDeque<>();
+        pending.add(exception);
+        while (!pending.isEmpty()) {
+            final Throwable cause = pending.removeFirst();
+            if (!visited.add(cause)) {
+                continue;
+            }
+            if (cause instanceof SQLException) {
+                final SQLException sql = (SQLException) cause;
+                final String state = sql.getSQLState();
+                if (sql instanceof SQLNonTransientConnectionException || sql instanceof SQLRecoverableException
+                        || state != null && (state.startsWith(Utils.DISCONNECTION_SQL_CODE_PREFIX) || Utils.isDisconnectionSqlCode(state))) {
+                    return true;
+                }
+                if (sql.getNextException() != null) {
+                    pending.add(sql.getNextException());
+                }
+            }
+            if (cause.getCause() != null) {
+                pending.add(cause.getCause());
+            }
+        }
+        return false;
     }
 
     @Override
@@ -740,6 +903,17 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
             return true;
         }
         return connection.isWrapperFor(iface);
+    }
+
+    /**
+     * Handles a logical prepared statement closing or becoming invalid. The default implementation does nothing.
+     *
+     * @param statement the logical statement.
+     * @param exception the failure that invalidated the statement, or null for a normal close.
+     * @since 2.15.0
+     */
+    protected void onStatementEvent(final PreparedStatement statement, final SQLException exception) {
+        // Only connection pool data sources with statement listeners need to dispatch these events.
     }
 
     @Override
@@ -969,23 +1143,35 @@ public class DelegatingConnection<C extends Connection> extends AbandonedTrace i
     public void setClientInfo(final Properties properties) throws SQLClientInfoException {
         try {
             checkOpen();
+            captureClientInfo();
             connection.setClientInfo(properties);
         } catch (final SQLClientInfoException e) {
-            throw e;
+            throw handleExceptionNoThrow(e);
         } catch (final SQLException e) {
-            throw new SQLClientInfoException("Connection is closed.", EMPTY_FAILED_PROPERTIES, e);
+            // The connection check failed before the driver could apply any property.
+            final Map<String, ClientInfoStatus> failed = new HashMap<>();
+            if (properties != null) {
+                properties.stringPropertyNames().forEach(name -> failed.put(name, ClientInfoStatus.REASON_UNKNOWN));
+            }
+            throw new SQLClientInfoException(e.getMessage(), failed, e);
         }
     }
 
     @Override
     public void setClientInfo(final String name, final String value) throws SQLClientInfoException {
+        final boolean firstWrite = restoreClientInfo && initialClientInfo == null;
         try {
             checkOpen();
+            captureClientInfo();
             connection.setClientInfo(name, value);
         } catch (final SQLClientInfoException e) {
-            throw e;
+            // The driver's failed-properties map lists properties it did not set, regardless of the reported reason.
+            if (firstWrite && e.getFailedProperties() != null && e.getFailedProperties().containsKey(name)) {
+                initialClientInfo = null;
+            }
+            throw handleExceptionNoThrow(e);
         } catch (final SQLException e) {
-            throw new SQLClientInfoException("Connection is closed.", EMPTY_FAILED_PROPERTIES, e);
+            throw new SQLClientInfoException(e.getMessage(), Collections.singletonMap(name, ClientInfoStatus.REASON_UNKNOWN), e);
         }
     }
 

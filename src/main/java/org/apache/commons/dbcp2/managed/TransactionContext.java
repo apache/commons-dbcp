@@ -19,7 +19,15 @@ package org.apache.commons.dbcp2.managed;
 import java.lang.ref.WeakReference;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Properties;
+import java.util.Set;
+import java.util.function.Predicate;
 
 import javax.transaction.RollbackException;
 import javax.transaction.Status;
@@ -28,6 +36,8 @@ import javax.transaction.SystemException;
 import javax.transaction.Transaction;
 import javax.transaction.TransactionSynchronizationRegistry;
 import javax.transaction.xa.XAResource;
+
+import org.apache.commons.dbcp2.Utils;
 
 /**
  * TransactionContext represents the association between a single XAConnectionFactory and a Transaction. This context
@@ -40,7 +50,16 @@ public class TransactionContext {
     private final TransactionRegistry transactionRegistry;
     private final WeakReference<Transaction> transactionRef;
     private final TransactionSynchronizationRegistry transactionSynchronizationRegistry;
-    private Connection sharedConnection;
+    /** Writers of each property, most recent first, with at most one entry per participating handle. */
+    private final Map<String, Deque<ManagedConnection<?>>> clientInfoOwners = new HashMap<>();
+
+    /** Original shared session properties that were not supplied by a participating handle. */
+    private Properties initialClientInfo;
+
+    /** A failed restoration must be completed before another handle uses this session. */
+    private volatile boolean clientInfoRestorePending;
+
+    private volatile Connection sharedConnection;
     private volatile boolean transactionComplete;
 
     /**
@@ -104,6 +123,209 @@ public class TransactionContext {
         } catch (final Exception e) {
             throw new SQLException("Unable to register transaction context listener", e);
         }
+    }
+
+    /**
+     * Copies the original session settings before the first private or shared write.
+     *
+     * @param connection the physical session to read.
+     * @return the session settings, or empty properties if client info discovery is unsupported.
+     * @throws SQLException if reading the session fails.
+     */
+    static Properties readClientInfo(final Connection connection) throws SQLException {
+        final Properties original = new Properties();
+        try {
+            final Properties current = connection.getClientInfo();
+            if (current != null) {
+                current.stringPropertyNames().forEach(name -> original.setProperty(name, current.getProperty(name)));
+            }
+        } catch (final SQLException e) {
+            if (!Utils.isFeatureNotSupported(e)) {
+                throw e;
+            }
+        } catch (final AbstractMethodError ignored) {
+            // The driver cannot enumerate client properties.
+        }
+        return original;
+    }
+
+    /** Saves the unmodified session settings once for all participants. */
+    synchronized void captureClientInfo() throws SQLException {
+        if (initialClientInfo == null) {
+            initialClientInfo = readClientInfo(sharedConnection);
+        }
+    }
+
+    /** Drops the closing handle's changes and exposes the most recent surviving values. */
+    synchronized void clearClientInfo(final ManagedConnection<?> owner) throws SQLException {
+        try {
+            retainClientInfo(writer -> writer != owner);
+        } finally {
+            // Even a failed close retires this handle. A retry must never replay its values.
+            clientInfoOwners.values().forEach(writers -> writers.remove(owner));
+            clientInfoOwners.values().removeIf(Deque::isEmpty);
+        }
+    }
+
+    /** Requires the last confirmed properties to be restored before another handle uses the session. */
+    synchronized void requireClientInfoRestore() {
+        if (initialClientInfo != null) {
+            clientInfoRestorePending = true;
+        }
+    }
+
+    /** Tests whether a failed cleanup or unconfirmed write still needs to be resolved. */
+    boolean isClientInfoRestorePending() {
+        return clientInfoRestorePending;
+    }
+
+    /** Completes interrupted cleanup before another operation can observe a departed handle's properties. */
+    synchronized void retryClientInfoRestore() throws SQLException {
+        if (clientInfoRestorePending) {
+            applyClientInfo(writer -> true);
+        }
+    }
+
+    /**
+     * Registers the original session settings and any changes the owner made before enlistment.
+     *
+     * @param owner the handle supplying the shared connection.
+     * @param original the settings before the first write, or null if no write occurred.
+     * @param names the properties set on the private handle.
+     * @param replaced whether a bulk operation also cleared omitted properties.
+     */
+    synchronized void registerClientInfo(final ManagedConnection<?> owner, final Properties original, final Set<String> names, final boolean replaced) {
+        initialClientInfo = original;
+        if (replaced) {
+            replaceClientInfo(owner, names);
+        } else {
+            names.forEach(name -> recordClientInfo(owner, name));
+        }
+    }
+
+    /** Gets the property names that a bulk replacement can clear, including factory defaults. */
+    synchronized Set<String> getClientInfoNames() {
+        final Set<String> names = new HashSet<>(clientInfoOwners.keySet());
+        if (initialClientInfo != null) {
+            names.addAll(initialClientInfo.stringPropertyNames());
+        }
+        return names;
+    }
+
+    /**
+     * Gets the value last written to a shared property.
+     *
+     * @param name the property name.
+     * @return the recorded value, including the original session value when no handle has set it.
+     */
+    synchronized String getRecordedClientInfo(final String name) {
+        final Deque<ManagedConnection<?>> writers = clientInfoOwners.get(name);
+        if (writers != null) {
+            return writers.getFirst().getLocalClientInfo(name);
+        }
+        return initialClientInfo == null ? null : initialClientInfo.getProperty(name);
+    }
+
+    /**
+     * Applies a joining handle's client properties without replacing the other participants' properties.
+     *
+     * @param owner the joining handle.
+     * @param values the properties to apply.
+     * @throws SQLException if the driver rejects the change.
+     */
+    synchronized void mergeClientInfo(final ManagedConnection<?> owner, final Map<String, String> values) throws SQLException {
+        retryClientInfoRestore();
+        if (clientInfoOwners.keySet().containsAll(values.keySet())) {
+            return;
+        }
+        captureClientInfo();
+        try {
+            for (final Map.Entry<String, String> entry : values.entrySet()) {
+                if (!clientInfoOwners.containsKey(entry.getKey())) {
+                    sharedConnection.setClientInfo(entry.getKey(), entry.getValue());
+                }
+            }
+        } catch (final SQLException e) {
+            // The driver may already have applied some entries. Restore the last known values before detaching.
+            try {
+                applyClientInfo(writer -> true);
+            } catch (final SQLException cleanup) {
+                if (cleanup != e) {
+                    e.addSuppressed(cleanup);
+                }
+            }
+            throw e;
+        }
+        for (final String name : values.keySet()) {
+            if (!clientInfoOwners.containsKey(name)) {
+                recordClientInfo(owner, name);
+            }
+        }
+    }
+
+    /**
+     * Restores the owner's private properties after other handles detach from the session.
+     *
+     * @param owner the handle keeping the session.
+     * @return the original session settings for future enlistments, or null if no handle wrote client properties.
+     * @throws SQLException if the driver cannot restore the properties.
+     */
+    synchronized Properties restoreClientInfo(final ManagedConnection<?> owner) throws SQLException {
+        retainClientInfo(writer -> writer == owner);
+        clientInfoOwners.clear();
+        final Properties original = initialClientInfo;
+        initialClientInfo = null;
+        return original;
+    }
+
+    /**
+     * Restores each property from the most recent remaining writer, falling back to the original session value.
+     *
+     * @param retain selects the handles still using the session.
+     * @throws SQLException if the session cannot be restored.
+     */
+    private void retainClientInfo(final Predicate<ManagedConnection<?>> retain) throws SQLException {
+        if (!clientInfoRestorePending && clientInfoOwners.values().stream().allMatch(writers -> retain.test(writers.getFirst()))) {
+            return;
+        }
+        captureClientInfo();
+        applyClientInfo(retain);
+    }
+
+    /** Rebuilds the session from its original settings and the retained writers, including after a failed merge. */
+    private void applyClientInfo(final Predicate<ManagedConnection<?>> retain) throws SQLException {
+        final Properties properties = new Properties();
+        properties.putAll(initialClientInfo);
+        clientInfoOwners.forEach((name, writers) -> {
+            final ManagedConnection<?> writer = writers.stream().filter(retain).findFirst().orElse(null);
+            if (writer != null) {
+                final String value = writer.getLocalClientInfo(name);
+                if (value == null) {
+                    properties.remove(name);
+                } else {
+                    properties.setProperty(name, value);
+                }
+            }
+        });
+        // Bulk replacement also works with drivers that reject a null single-property value.
+        clientInfoRestorePending = true;
+        sharedConnection.setClientInfo(properties);
+        clientInfoRestorePending = false;
+    }
+
+    /** Registers a single-property update on the shared session. */
+    synchronized void recordClientInfo(final ManagedConnection<?> owner, final String name) {
+        final Deque<ManagedConnection<?>> writers = clientInfoOwners.computeIfAbsent(name, key -> new ArrayDeque<>());
+        writers.remove(owner);
+        writers.addFirst(owner);
+    }
+
+    /** A successful bulk update replaces all previous client properties. */
+    synchronized void replaceClientInfo(final ManagedConnection<?> owner, final Iterable<String> names) {
+        // A bulk replacement also writes the absence of every property it omits.
+        final Set<String> affected = getClientInfoNames();
+        names.forEach(affected::add);
+        affected.forEach(name -> recordClientInfo(owner, name));
     }
 
     /**

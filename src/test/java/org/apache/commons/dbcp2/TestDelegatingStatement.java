@@ -24,17 +24,22 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class TestDelegatingStatement {
 
@@ -594,5 +599,52 @@ public class TestDelegatingStatement {
         assertTrue(delegatingStatement.isWrapperFor(DelegatingStatement.class));
         assertTrue(delegatingStatement.isWrapperFor(mockedStatement.getClass()));
         assertFalse(delegatingStatement.isWrapperFor(String.class));
+    }
+
+    /** Multiple wrappers must not read the same update count from the driver more than once. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCountAfterCursor(final boolean large) throws SQLException {
+        final long count = large ? Integer.MAX_VALUE + 12L : 7;
+        when(mockedStatement.execute("mixed results")).thenReturn(true);
+        when(mockedStatement.getMoreResults()).thenReturn(false, true, false);
+        if (large) {
+            when(mockedStatement.getLargeUpdateCount()).thenReturn(count, -1L);
+        } else {
+            when(mockedStatement.getLargeUpdateCount()).thenThrow(new UnsupportedOperationException());
+            when(mockedStatement.getUpdateCount()).thenReturn((int) count, -1);
+        }
+        try (Statement outer = new DelegatingStatement(delegatingConnection, delegatingStatement)) {
+            outer.closeOnCompletion();
+            assertTrue(outer.execute("mixed results"));
+            assertFalse(outer.getMoreResults());
+            assertFalse(outer.isClosed());
+            assertEquals(count, large ? outer.getLargeUpdateCount() : outer.getUpdateCount());
+            assertTrue(outer.getMoreResults());
+            assertFalse(outer.getMoreResults());
+            assertTrue(outer.isClosed());
+            if (large) {
+                verify(mockedStatement, times(2)).getLargeUpdateCount();
+                verify(mockedStatement, never()).getUpdateCount();
+            } else {
+                verify(mockedStatement, times(2)).getUpdateCount();
+            }
+        }
+    }
+
+    /** A new driver result must be released if retiring the old result fails. */
+    @Test
+    void testReexecutionCleanupFailure() throws SQLException {
+        final ResultSet replacement = mock(ResultSet.class);
+        when(mockedStatement.executeQuery("query")).thenReturn(testerResultSet, replacement);
+        testerResultSet.setSqlExceptionOnClose(true);
+        try (Statement statement = delegatingStatement) {
+            statement.closeOnCompletion();
+            final ResultSet first = statement.executeQuery("query");
+            final SQLException failure = assertThrows(SQLException.class, () -> statement.executeQuery("query"));
+            assertEquals("TestSQLExceptionOnClose", failure.getMessage());
+            assertTrue(first.isClosed());
+            verify(replacement).close();
+        }
     }
 }

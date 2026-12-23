@@ -128,8 +128,10 @@ public class PoolableConnectionFactory implements PooledObjectFactory<PoolableCo
         if (defaultCatalog != null && !defaultCatalog.equals(poolableConnection.getCatalog())) {
             poolableConnection.setCatalog(defaultCatalog);
         }
-        if (defaultSchema != null) {
-            // A previous borrower may have changed the session schema through SQL.
+        // A previous borrower may have changed the session schema through SQL, even without a configured default.
+        if (defaultSchema == null) {
+            poolableConnection.captureSchema();
+        } else {
             poolableConnection.clearCachedSchema();
             if (!defaultSchema.equals(Jdbc41Bridge.getSchema(poolableConnection))) {
                 Jdbc41Bridge.setSchema(poolableConnection, defaultSchema);
@@ -569,6 +571,8 @@ public class PoolableConnectionFactory implements PooledObjectFactory<PoolableCo
         }
 
         conn.passivate();
+        // The connection is returning to the pool. Physical destruction also calls passivate() and must not query a closed driver.
+        conn.restoreSchema();
     }
 
     /**

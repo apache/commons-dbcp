@@ -30,6 +30,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.RowId;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLType;
 import java.sql.SQLWarning;
 import java.sql.SQLXML;
@@ -55,6 +56,11 @@ import java.util.Map;
  * @since 2.0
  */
 public final class DelegatingResultSet extends AbandonedTrace implements ResultSet {
+
+    /** Distinguishes driver cursors from the empty generated keys supplied before execution. */
+    private enum Kind {
+        RESULT, KEYS, EMPTY_KEYS
+    }
 
     /**
      * Wraps the given result set in a delegate.
@@ -85,11 +91,28 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
         if (resultSet == null) {
             return null;
         }
-        return new DelegatingResultSet(statement, resultSet);
+        return new DelegatingResultSet(statement, resultSet, Kind.RESULT);
     }
+
+    /**
+     * Wraps generated keys separately from the statement's sequence of results.
+     *
+     * @param statement the owning statement.
+     * @param keys the driver's generated keys or an empty row set before execution.
+     * @param empty whether this is the pool's pre-execution row set.
+     * @return the wrapped keys or null if the driver supplied none.
+     */
+    static ResultSet wrapGeneratedKeys(final Statement statement, final ResultSet keys, final boolean empty) {
+        return keys == null ? null : new DelegatingResultSet(statement, keys, empty ? Kind.EMPTY_KEYS : Kind.KEYS);
+    }
+
+    private final Kind kind;
 
     /** Access policy retained after the parent references are cleared on close. */
     private volatile boolean accessToUnderlyingConnectionAllowed = true;
+
+    /** Whether the application or the owning statement has explicitly closed this wrapper. */
+    private volatile boolean closed;
 
     /** My delegate. **/
     private final ResultSet resultSet;
@@ -117,6 +140,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
         super((AbandonedTrace) connection);
         this.connection = connection;
         this.resultSet = resultSet;
+        this.kind = Kind.RESULT;
     }
 
     /**
@@ -131,17 +155,19 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
      *            The Statement which created the ResultSet.
      * @param resultSet
      *            The ResultSet to wrap.
+     * @param kind the origin of the cursor.
      */
-    private DelegatingResultSet(final Statement statement, final ResultSet resultSet) {
+    private DelegatingResultSet(final Statement statement, final ResultSet resultSet, final Kind kind) {
         super((AbandonedTrace) statement);
         this.statement = statement;
         this.resultSet = resultSet;
+        this.kind = kind;
     }
 
     @Override
     public boolean absolute(final int row) throws SQLException {
         try {
-            return resultSet.absolute(row);
+            return openResultSet().absolute(row);
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -151,7 +177,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void afterLast() throws SQLException {
         try {
-            resultSet.afterLast();
+            openResultSet().afterLast();
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -160,7 +186,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void beforeFirst() throws SQLException {
         try {
-            resultSet.beforeFirst();
+            openResultSet().beforeFirst();
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -169,7 +195,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void cancelRowUpdates() throws SQLException {
         try {
-            resultSet.cancelRowUpdates();
+            openResultSet().cancelRowUpdates();
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -178,7 +204,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void clearWarnings() throws SQLException {
         try {
-            resultSet.clearWarnings();
+            openResultSet().clearWarnings();
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -190,26 +216,40 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
      */
     @Override
     public void close() throws SQLException {
+        close(true);
+    }
+
+    /** Closes a superseded result without treating it as completion of the new execution. */
+    void close(final boolean notifyOwner) throws SQLException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        final Statement owner = statement;
         accessToUnderlyingConnectionAllowed = isAccessToUnderlyingConnectionAllowed();
         try {
-            if (statement != null) {
-                removeThisTrace(statement);
-                statement = null;
+            if (!notifyOwner && resultSet instanceof DelegatingResultSet) {
+                ((DelegatingResultSet) resultSet).close(false);
+            } else {
+                resultSet.close();
             }
-            if (connection != null) {
-                removeThisTrace(connection);
-                connection = null;
-            }
-            resultSet.close();
         } catch (final SQLException e) {
             handleException(e);
+        } finally {
+            removeThisTrace(owner);
+            removeThisTrace(connection);
+            statement = null;
+            connection = null;
+        }
+        if (notifyOwner && owner instanceof DelegatingStatement) {
+            ((DelegatingStatement) owner).resultClosed(this);
         }
     }
 
     @Override
     public void deleteRow() throws SQLException {
         try {
-            resultSet.deleteRow();
+            openResultSetForWrite().deleteRow();
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -218,7 +258,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public int findColumn(final String columnName) throws SQLException {
         try {
-            return resultSet.findColumn(columnName);
+            return openResultSet().findColumn(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -228,7 +268,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean first() throws SQLException {
         try {
-            return resultSet.first();
+            return openResultSet().first();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -238,7 +278,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Array getArray(final int i) throws SQLException {
         try {
-            return resultSet.getArray(i);
+            return openResultSet().getArray(i);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -248,7 +288,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Array getArray(final String colName) throws SQLException {
         try {
-            return resultSet.getArray(colName);
+            return openResultSet().getArray(colName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -258,7 +298,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public InputStream getAsciiStream(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getAsciiStream(columnIndex);
+            return openResultSet().getAsciiStream(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -268,7 +308,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public InputStream getAsciiStream(final String columnName) throws SQLException {
         try {
-            return resultSet.getAsciiStream(columnName);
+            return openResultSet().getAsciiStream(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -278,7 +318,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public BigDecimal getBigDecimal(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getBigDecimal(columnIndex);
+            return openResultSet().getBigDecimal(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -294,7 +334,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public BigDecimal getBigDecimal(final int columnIndex, final int scale) throws SQLException {
         try {
-            return resultSet.getBigDecimal(columnIndex);
+            return openResultSet().getBigDecimal(columnIndex, scale);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -304,7 +344,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public BigDecimal getBigDecimal(final String columnName) throws SQLException {
         try {
-            return resultSet.getBigDecimal(columnName);
+            return openResultSet().getBigDecimal(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -320,7 +360,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public BigDecimal getBigDecimal(final String columnName, final int scale) throws SQLException {
         try {
-            return resultSet.getBigDecimal(columnName);
+            return openResultSet().getBigDecimal(columnName, scale);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -330,7 +370,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public InputStream getBinaryStream(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getBinaryStream(columnIndex);
+            return openResultSet().getBinaryStream(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -340,7 +380,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public InputStream getBinaryStream(final String columnName) throws SQLException {
         try {
-            return resultSet.getBinaryStream(columnName);
+            return openResultSet().getBinaryStream(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -350,7 +390,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Blob getBlob(final int i) throws SQLException {
         try {
-            return resultSet.getBlob(i);
+            return openResultSet().getBlob(i);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -360,7 +400,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Blob getBlob(final String colName) throws SQLException {
         try {
-            return resultSet.getBlob(colName);
+            return openResultSet().getBlob(colName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -370,7 +410,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean getBoolean(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getBoolean(columnIndex);
+            return openResultSet().getBoolean(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -380,7 +420,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean getBoolean(final String columnName) throws SQLException {
         try {
-            return resultSet.getBoolean(columnName);
+            return openResultSet().getBoolean(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -390,7 +430,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public byte getByte(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getByte(columnIndex);
+            return openResultSet().getByte(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -400,7 +440,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public byte getByte(final String columnName) throws SQLException {
         try {
-            return resultSet.getByte(columnName);
+            return openResultSet().getByte(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -410,7 +450,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public byte[] getBytes(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getBytes(columnIndex);
+            return openResultSet().getBytes(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -420,7 +460,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public byte[] getBytes(final String columnName) throws SQLException {
         try {
-            return resultSet.getBytes(columnName);
+            return openResultSet().getBytes(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -430,7 +470,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Reader getCharacterStream(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getCharacterStream(columnIndex);
+            return openResultSet().getCharacterStream(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -440,7 +480,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Reader getCharacterStream(final String columnName) throws SQLException {
         try {
-            return resultSet.getCharacterStream(columnName);
+            return openResultSet().getCharacterStream(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -450,7 +490,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Clob getClob(final int i) throws SQLException {
         try {
-            return resultSet.getClob(i);
+            return openResultSet().getClob(i);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -460,7 +500,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Clob getClob(final String colName) throws SQLException {
         try {
-            return resultSet.getClob(colName);
+            return openResultSet().getClob(colName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -470,7 +510,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public int getConcurrency() throws SQLException {
         try {
-            return resultSet.getConcurrency();
+            return openResultSet().getConcurrency();
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -480,7 +520,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public String getCursorName() throws SQLException {
         try {
-            return resultSet.getCursorName();
+            return openResultSet().getCursorName();
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -490,7 +530,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Date getDate(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getDate(columnIndex);
+            return openResultSet().getDate(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -500,7 +540,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Date getDate(final int columnIndex, final Calendar cal) throws SQLException {
         try {
-            return resultSet.getDate(columnIndex, cal);
+            return openResultSet().getDate(columnIndex, cal);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -510,7 +550,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Date getDate(final String columnName) throws SQLException {
         try {
-            return resultSet.getDate(columnName);
+            return openResultSet().getDate(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -520,7 +560,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Date getDate(final String columnName, final Calendar cal) throws SQLException {
         try {
-            return resultSet.getDate(columnName, cal);
+            return openResultSet().getDate(columnName, cal);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -539,7 +579,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public double getDouble(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getDouble(columnIndex);
+            return openResultSet().getDouble(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -549,7 +589,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public double getDouble(final String columnName) throws SQLException {
         try {
-            return resultSet.getDouble(columnName);
+            return openResultSet().getDouble(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -559,7 +599,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public int getFetchDirection() throws SQLException {
         try {
-            return resultSet.getFetchDirection();
+            return openResultSet().getFetchDirection();
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -569,7 +609,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public int getFetchSize() throws SQLException {
         try {
-            return resultSet.getFetchSize();
+            return openResultSet().getFetchSize();
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -579,7 +619,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public float getFloat(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getFloat(columnIndex);
+            return openResultSet().getFloat(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -589,7 +629,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public float getFloat(final String columnName) throws SQLException {
         try {
-            return resultSet.getFloat(columnName);
+            return openResultSet().getFloat(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -599,7 +639,8 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public int getHoldability() throws SQLException {
         try {
-            return resultSet.getHoldability();
+            final ResultSet open = openResultSet();
+            return kind == Kind.EMPTY_KEYS ? statement.getResultSetHoldability() : open.getHoldability();
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -624,7 +665,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public int getInt(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getInt(columnIndex);
+            return openResultSet().getInt(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -634,7 +675,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public int getInt(final String columnName) throws SQLException {
         try {
-            return resultSet.getInt(columnName);
+            return openResultSet().getInt(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -644,7 +685,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public long getLong(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getLong(columnIndex);
+            return openResultSet().getLong(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -654,7 +695,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public long getLong(final String columnName) throws SQLException {
         try {
-            return resultSet.getLong(columnName);
+            return openResultSet().getLong(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -664,7 +705,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public ResultSetMetaData getMetaData() throws SQLException {
         try {
-            return resultSet.getMetaData();
+            return openResultSet().getMetaData();
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -674,7 +715,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Reader getNCharacterStream(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getNCharacterStream(columnIndex);
+            return openResultSet().getNCharacterStream(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -684,7 +725,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Reader getNCharacterStream(final String columnLabel) throws SQLException {
         try {
-            return resultSet.getNCharacterStream(columnLabel);
+            return openResultSet().getNCharacterStream(columnLabel);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -694,7 +735,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public NClob getNClob(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getNClob(columnIndex);
+            return openResultSet().getNClob(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -704,7 +745,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public NClob getNClob(final String columnLabel) throws SQLException {
         try {
-            return resultSet.getNClob(columnLabel);
+            return openResultSet().getNClob(columnLabel);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -714,7 +755,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public String getNString(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getNString(columnIndex);
+            return openResultSet().getNString(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -724,7 +765,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public String getNString(final String columnLabel) throws SQLException {
         try {
-            return resultSet.getNString(columnLabel);
+            return openResultSet().getNString(columnLabel);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -734,7 +775,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Object getObject(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getObject(columnIndex);
+            return openResultSet().getObject(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -744,7 +785,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public <T> T getObject(final int columnIndex, final Class<T> type) throws SQLException {
         try {
-            return Jdbc41Bridge.getObject(resultSet, columnIndex, type);
+            return Jdbc41Bridge.getObject(openResultSet(), columnIndex, type);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -754,7 +795,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Object getObject(final int i, final Map<String, Class<?>> map) throws SQLException {
         try {
-            return resultSet.getObject(i, map);
+            return openResultSet().getObject(i, map);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -764,7 +805,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Object getObject(final String columnName) throws SQLException {
         try {
-            return resultSet.getObject(columnName);
+            return openResultSet().getObject(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -774,7 +815,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public <T> T getObject(final String columnLabel, final Class<T> type) throws SQLException {
         try {
-            return Jdbc41Bridge.getObject(resultSet, columnLabel, type);
+            return Jdbc41Bridge.getObject(openResultSet(), columnLabel, type);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -784,7 +825,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Object getObject(final String colName, final Map<String, Class<?>> map) throws SQLException {
         try {
-            return resultSet.getObject(colName, map);
+            return openResultSet().getObject(colName, map);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -794,7 +835,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Ref getRef(final int i) throws SQLException {
         try {
-            return resultSet.getRef(i);
+            return openResultSet().getRef(i);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -804,7 +845,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Ref getRef(final String colName) throws SQLException {
         try {
-            return resultSet.getRef(colName);
+            return openResultSet().getRef(colName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -814,7 +855,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public int getRow() throws SQLException {
         try {
-            return resultSet.getRow();
+            return openResultSet().getRow();
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -824,7 +865,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public RowId getRowId(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getRowId(columnIndex);
+            return openResultSet().getRowId(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -834,7 +875,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public RowId getRowId(final String columnLabel) throws SQLException {
         try {
-            return resultSet.getRowId(columnLabel);
+            return openResultSet().getRowId(columnLabel);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -844,7 +885,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public short getShort(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getShort(columnIndex);
+            return openResultSet().getShort(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -854,7 +895,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public short getShort(final String columnName) throws SQLException {
         try {
-            return resultSet.getShort(columnName);
+            return openResultSet().getShort(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -864,7 +905,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public SQLXML getSQLXML(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getSQLXML(columnIndex);
+            return openResultSet().getSQLXML(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -874,7 +915,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public SQLXML getSQLXML(final String columnLabel) throws SQLException {
         try {
-            return resultSet.getSQLXML(columnLabel);
+            return openResultSet().getSQLXML(columnLabel);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -883,13 +924,16 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
 
     @Override
     public Statement getStatement() throws SQLException {
+        if (isClosed()) {
+            throw new SQLException("Result set is closed.");
+        }
         return statement;
     }
 
     @Override
     public String getString(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getString(columnIndex);
+            return openResultSet().getString(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -899,7 +943,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public String getString(final String columnName) throws SQLException {
         try {
-            return resultSet.getString(columnName);
+            return openResultSet().getString(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -909,7 +953,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Time getTime(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getTime(columnIndex);
+            return openResultSet().getTime(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -919,7 +963,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Time getTime(final int columnIndex, final Calendar cal) throws SQLException {
         try {
-            return resultSet.getTime(columnIndex, cal);
+            return openResultSet().getTime(columnIndex, cal);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -929,7 +973,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Time getTime(final String columnName) throws SQLException {
         try {
-            return resultSet.getTime(columnName);
+            return openResultSet().getTime(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -939,7 +983,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Time getTime(final String columnName, final Calendar cal) throws SQLException {
         try {
-            return resultSet.getTime(columnName, cal);
+            return openResultSet().getTime(columnName, cal);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -949,7 +993,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Timestamp getTimestamp(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getTimestamp(columnIndex);
+            return openResultSet().getTimestamp(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -959,7 +1003,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Timestamp getTimestamp(final int columnIndex, final Calendar cal) throws SQLException {
         try {
-            return resultSet.getTimestamp(columnIndex, cal);
+            return openResultSet().getTimestamp(columnIndex, cal);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -969,7 +1013,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Timestamp getTimestamp(final String columnName) throws SQLException {
         try {
-            return resultSet.getTimestamp(columnName);
+            return openResultSet().getTimestamp(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -979,7 +1023,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public Timestamp getTimestamp(final String columnName, final Calendar cal) throws SQLException {
         try {
-            return resultSet.getTimestamp(columnName, cal);
+            return openResultSet().getTimestamp(columnName, cal);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -989,7 +1033,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public int getType() throws SQLException {
         try {
-            return resultSet.getType();
+            return openResultSet().getType();
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -1005,7 +1049,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public InputStream getUnicodeStream(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getUnicodeStream(columnIndex);
+            return openResultSet().getUnicodeStream(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -1021,7 +1065,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public InputStream getUnicodeStream(final String columnName) throws SQLException {
         try {
-            return resultSet.getUnicodeStream(columnName);
+            return openResultSet().getUnicodeStream(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -1031,7 +1075,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public java.net.URL getURL(final int columnIndex) throws SQLException {
         try {
-            return resultSet.getURL(columnIndex);
+            return openResultSet().getURL(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -1041,7 +1085,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public java.net.URL getURL(final String columnName) throws SQLException {
         try {
-            return resultSet.getURL(columnName);
+            return openResultSet().getURL(columnName);
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -1051,7 +1095,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public SQLWarning getWarnings() throws SQLException {
         try {
-            return resultSet.getWarnings();
+            return openResultSet().getWarnings();
         } catch (final SQLException e) {
             handleException(e);
             return null;
@@ -1077,7 +1121,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void insertRow() throws SQLException {
         try {
-            resultSet.insertRow();
+            openResultSetForWrite().insertRow();
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1105,7 +1149,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean isAfterLast() throws SQLException {
         try {
-            return resultSet.isAfterLast();
+            return openResultSet().isAfterLast();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1115,17 +1159,29 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean isBeforeFirst() throws SQLException {
         try {
-            return resultSet.isBeforeFirst();
+            return openResultSet().isBeforeFirst();
         } catch (final SQLException e) {
             handleException(e);
             return false;
         }
     }
 
+    /**
+     * Tests whether this cursor is independent of the multiple-result sequence.
+     *
+     * @return whether the caller requested generated keys.
+     */
+    boolean isGeneratedKeys() {
+        return kind != Kind.RESULT;
+    }
+
     @Override
     public boolean isClosed() throws SQLException {
         try {
-            return resultSet.isClosed();
+            return closed || resultSet.isClosed();
+        } catch (final SQLFeatureNotSupportedException | AbstractMethodError e) {
+            // Legacy drivers and the JDK CachedRowSet may not implement isClosed().
+            return closed;
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1135,7 +1191,8 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean isFirst() throws SQLException {
         try {
-            return resultSet.isFirst();
+            final ResultSet open = openResultSet();
+            return kind != Kind.EMPTY_KEYS && open.isFirst();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1145,7 +1202,8 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean isLast() throws SQLException {
         try {
-            return resultSet.isLast();
+            final ResultSet open = openResultSet();
+            return kind != Kind.EMPTY_KEYS && open.isLast();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1169,7 +1227,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean last() throws SQLException {
         try {
-            return resultSet.last();
+            return openResultSet().last();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1179,7 +1237,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void moveToCurrentRow() throws SQLException {
         try {
-            resultSet.moveToCurrentRow();
+            openResultSet().moveToCurrentRow();
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1188,16 +1246,35 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void moveToInsertRow() throws SQLException {
         try {
-            resultSet.moveToInsertRow();
+            openResultSet().moveToInsertRow();
         } catch (final SQLException e) {
             handleException(e);
         }
     }
 
+    /** Some delegates, in particular CachedRowSet, continue to accept reads and updates after close. */
+    private ResultSet openResultSet() throws SQLException {
+        if (closed) {
+            throw new SQLException("Result set is closed.");
+        }
+        return resultSet;
+    }
+
+    /** Enlists before sending row changes to the database without retiring this cursor. */
+    private ResultSet openResultSetForWrite() throws SQLException {
+        final ResultSet rows = openResultSet();
+        if (statement instanceof DelegatingStatement) {
+            ((DelegatingStatement) statement).checkExecutionContext();
+        } else if (connection instanceof DelegatingConnection) {
+            ((DelegatingConnection<?>) connection).checkOpen();
+        }
+        return rows;
+    }
+
     @Override
     public boolean next() throws SQLException {
         try {
-            return resultSet.next();
+            return openResultSet().next();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1207,7 +1284,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean previous() throws SQLException {
         try {
-            return resultSet.previous();
+            return openResultSet().previous();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1217,7 +1294,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void refreshRow() throws SQLException {
         try {
-            resultSet.refreshRow();
+            openResultSet().refreshRow();
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1226,7 +1303,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean relative(final int rows) throws SQLException {
         try {
-            return resultSet.relative(rows);
+            return openResultSet().relative(rows);
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1236,7 +1313,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean rowDeleted() throws SQLException {
         try {
-            return resultSet.rowDeleted();
+            return openResultSet().rowDeleted();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1246,7 +1323,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean rowInserted() throws SQLException {
         try {
-            return resultSet.rowInserted();
+            return openResultSet().rowInserted();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1256,7 +1333,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean rowUpdated() throws SQLException {
         try {
-            return resultSet.rowUpdated();
+            return openResultSet().rowUpdated();
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -1266,7 +1343,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void setFetchDirection(final int direction) throws SQLException {
         try {
-            resultSet.setFetchDirection(direction);
+            openResultSet().setFetchDirection(direction);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1275,7 +1352,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void setFetchSize(final int rows) throws SQLException {
         try {
-            resultSet.setFetchSize(rows);
+            openResultSet().setFetchSize(rows);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1303,7 +1380,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateArray(final int columnIndex, final Array x) throws SQLException {
         try {
-            resultSet.updateArray(columnIndex, x);
+            openResultSet().updateArray(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1312,7 +1389,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateArray(final String columnName, final Array x) throws SQLException {
         try {
-            resultSet.updateArray(columnName, x);
+            openResultSet().updateArray(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1321,7 +1398,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateAsciiStream(final int columnIndex, final InputStream inputStream) throws SQLException {
         try {
-            resultSet.updateAsciiStream(columnIndex, inputStream);
+            openResultSet().updateAsciiStream(columnIndex, inputStream);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1330,7 +1407,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateAsciiStream(final int columnIndex, final InputStream x, final int length) throws SQLException {
         try {
-            resultSet.updateAsciiStream(columnIndex, x, length);
+            openResultSet().updateAsciiStream(columnIndex, x, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1340,7 +1417,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateAsciiStream(final int columnIndex, final InputStream inputStream, final long length)
             throws SQLException {
         try {
-            resultSet.updateAsciiStream(columnIndex, inputStream, length);
+            openResultSet().updateAsciiStream(columnIndex, inputStream, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1349,7 +1426,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateAsciiStream(final String columnLabel, final InputStream inputStream) throws SQLException {
         try {
-            resultSet.updateAsciiStream(columnLabel, inputStream);
+            openResultSet().updateAsciiStream(columnLabel, inputStream);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1358,7 +1435,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateAsciiStream(final String columnName, final InputStream x, final int length) throws SQLException {
         try {
-            resultSet.updateAsciiStream(columnName, x, length);
+            openResultSet().updateAsciiStream(columnName, x, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1368,7 +1445,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateAsciiStream(final String columnLabel, final InputStream inputStream, final long length)
             throws SQLException {
         try {
-            resultSet.updateAsciiStream(columnLabel, inputStream, length);
+            openResultSet().updateAsciiStream(columnLabel, inputStream, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1377,7 +1454,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBigDecimal(final int columnIndex, final BigDecimal x) throws SQLException {
         try {
-            resultSet.updateBigDecimal(columnIndex, x);
+            openResultSet().updateBigDecimal(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1386,7 +1463,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBigDecimal(final String columnName, final BigDecimal x) throws SQLException {
         try {
-            resultSet.updateBigDecimal(columnName, x);
+            openResultSet().updateBigDecimal(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1395,7 +1472,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBinaryStream(final int columnIndex, final InputStream inputStream) throws SQLException {
         try {
-            resultSet.updateBinaryStream(columnIndex, inputStream);
+            openResultSet().updateBinaryStream(columnIndex, inputStream);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1404,7 +1481,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBinaryStream(final int columnIndex, final InputStream x, final int length) throws SQLException {
         try {
-            resultSet.updateBinaryStream(columnIndex, x, length);
+            openResultSet().updateBinaryStream(columnIndex, x, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1414,7 +1491,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateBinaryStream(final int columnIndex, final InputStream inputStream, final long length)
             throws SQLException {
         try {
-            resultSet.updateBinaryStream(columnIndex, inputStream, length);
+            openResultSet().updateBinaryStream(columnIndex, inputStream, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1423,7 +1500,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBinaryStream(final String columnLabel, final InputStream inputStream) throws SQLException {
         try {
-            resultSet.updateBinaryStream(columnLabel, inputStream);
+            openResultSet().updateBinaryStream(columnLabel, inputStream);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1432,7 +1509,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBinaryStream(final String columnName, final InputStream x, final int length) throws SQLException {
         try {
-            resultSet.updateBinaryStream(columnName, x, length);
+            openResultSet().updateBinaryStream(columnName, x, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1442,7 +1519,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateBinaryStream(final String columnLabel, final InputStream inputStream, final long length)
             throws SQLException {
         try {
-            resultSet.updateBinaryStream(columnLabel, inputStream, length);
+            openResultSet().updateBinaryStream(columnLabel, inputStream, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1451,7 +1528,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBlob(final int columnIndex, final Blob x) throws SQLException {
         try {
-            resultSet.updateBlob(columnIndex, x);
+            openResultSet().updateBlob(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1460,7 +1537,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBlob(final int columnIndex, final InputStream inputStream) throws SQLException {
         try {
-            resultSet.updateBlob(columnIndex, inputStream);
+            openResultSet().updateBlob(columnIndex, inputStream);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1470,7 +1547,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateBlob(final int columnIndex, final InputStream inputStream, final long length)
             throws SQLException {
         try {
-            resultSet.updateBlob(columnIndex, inputStream, length);
+            openResultSet().updateBlob(columnIndex, inputStream, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1479,7 +1556,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBlob(final String columnName, final Blob x) throws SQLException {
         try {
-            resultSet.updateBlob(columnName, x);
+            openResultSet().updateBlob(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1488,7 +1565,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBlob(final String columnLabel, final InputStream inputStream) throws SQLException {
         try {
-            resultSet.updateBlob(columnLabel, inputStream);
+            openResultSet().updateBlob(columnLabel, inputStream);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1498,7 +1575,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateBlob(final String columnLabel, final InputStream inputStream, final long length)
             throws SQLException {
         try {
-            resultSet.updateBlob(columnLabel, inputStream, length);
+            openResultSet().updateBlob(columnLabel, inputStream, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1507,7 +1584,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBoolean(final int columnIndex, final boolean x) throws SQLException {
         try {
-            resultSet.updateBoolean(columnIndex, x);
+            openResultSet().updateBoolean(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1516,7 +1593,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBoolean(final String columnName, final boolean x) throws SQLException {
         try {
-            resultSet.updateBoolean(columnName, x);
+            openResultSet().updateBoolean(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1525,7 +1602,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateByte(final int columnIndex, final byte x) throws SQLException {
         try {
-            resultSet.updateByte(columnIndex, x);
+            openResultSet().updateByte(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1534,7 +1611,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateByte(final String columnName, final byte x) throws SQLException {
         try {
-            resultSet.updateByte(columnName, x);
+            openResultSet().updateByte(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1543,7 +1620,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBytes(final int columnIndex, final byte[] x) throws SQLException {
         try {
-            resultSet.updateBytes(columnIndex, x);
+            openResultSet().updateBytes(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1552,7 +1629,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateBytes(final String columnName, final byte[] x) throws SQLException {
         try {
-            resultSet.updateBytes(columnName, x);
+            openResultSet().updateBytes(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1561,7 +1638,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateCharacterStream(final int columnIndex, final Reader reader) throws SQLException {
         try {
-            resultSet.updateCharacterStream(columnIndex, reader);
+            openResultSet().updateCharacterStream(columnIndex, reader);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1570,7 +1647,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateCharacterStream(final int columnIndex, final Reader x, final int length) throws SQLException {
         try {
-            resultSet.updateCharacterStream(columnIndex, x, length);
+            openResultSet().updateCharacterStream(columnIndex, x, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1580,7 +1657,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateCharacterStream(final int columnIndex, final Reader reader, final long length)
             throws SQLException {
         try {
-            resultSet.updateCharacterStream(columnIndex, reader, length);
+            openResultSet().updateCharacterStream(columnIndex, reader, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1589,7 +1666,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateCharacterStream(final String columnLabel, final Reader reader) throws SQLException {
         try {
-            resultSet.updateCharacterStream(columnLabel, reader);
+            openResultSet().updateCharacterStream(columnLabel, reader);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1599,7 +1676,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateCharacterStream(final String columnName, final Reader reader, final int length)
             throws SQLException {
         try {
-            resultSet.updateCharacterStream(columnName, reader, length);
+            openResultSet().updateCharacterStream(columnName, reader, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1609,7 +1686,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateCharacterStream(final String columnLabel, final Reader reader, final long length)
             throws SQLException {
         try {
-            resultSet.updateCharacterStream(columnLabel, reader, length);
+            openResultSet().updateCharacterStream(columnLabel, reader, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1618,7 +1695,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateClob(final int columnIndex, final Clob x) throws SQLException {
         try {
-            resultSet.updateClob(columnIndex, x);
+            openResultSet().updateClob(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1627,7 +1704,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateClob(final int columnIndex, final Reader reader) throws SQLException {
         try {
-            resultSet.updateClob(columnIndex, reader);
+            openResultSet().updateClob(columnIndex, reader);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1636,7 +1713,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateClob(final int columnIndex, final Reader reader, final long length) throws SQLException {
         try {
-            resultSet.updateClob(columnIndex, reader, length);
+            openResultSet().updateClob(columnIndex, reader, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1645,7 +1722,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateClob(final String columnName, final Clob x) throws SQLException {
         try {
-            resultSet.updateClob(columnName, x);
+            openResultSet().updateClob(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1654,7 +1731,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateClob(final String columnLabel, final Reader reader) throws SQLException {
         try {
-            resultSet.updateClob(columnLabel, reader);
+            openResultSet().updateClob(columnLabel, reader);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1663,7 +1740,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateClob(final String columnLabel, final Reader reader, final long length) throws SQLException {
         try {
-            resultSet.updateClob(columnLabel, reader, length);
+            openResultSet().updateClob(columnLabel, reader, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1672,7 +1749,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateDate(final int columnIndex, final Date x) throws SQLException {
         try {
-            resultSet.updateDate(columnIndex, x);
+            openResultSet().updateDate(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1681,7 +1758,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateDate(final String columnName, final Date x) throws SQLException {
         try {
-            resultSet.updateDate(columnName, x);
+            openResultSet().updateDate(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1690,7 +1767,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateDouble(final int columnIndex, final double x) throws SQLException {
         try {
-            resultSet.updateDouble(columnIndex, x);
+            openResultSet().updateDouble(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1699,7 +1776,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateDouble(final String columnName, final double x) throws SQLException {
         try {
-            resultSet.updateDouble(columnName, x);
+            openResultSet().updateDouble(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1708,7 +1785,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateFloat(final int columnIndex, final float x) throws SQLException {
         try {
-            resultSet.updateFloat(columnIndex, x);
+            openResultSet().updateFloat(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1717,7 +1794,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateFloat(final String columnName, final float x) throws SQLException {
         try {
-            resultSet.updateFloat(columnName, x);
+            openResultSet().updateFloat(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1726,7 +1803,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateInt(final int columnIndex, final int x) throws SQLException {
         try {
-            resultSet.updateInt(columnIndex, x);
+            openResultSet().updateInt(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1735,7 +1812,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateInt(final String columnName, final int x) throws SQLException {
         try {
-            resultSet.updateInt(columnName, x);
+            openResultSet().updateInt(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1744,7 +1821,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateLong(final int columnIndex, final long x) throws SQLException {
         try {
-            resultSet.updateLong(columnIndex, x);
+            openResultSet().updateLong(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1753,7 +1830,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateLong(final String columnName, final long x) throws SQLException {
         try {
-            resultSet.updateLong(columnName, x);
+            openResultSet().updateLong(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1762,7 +1839,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNCharacterStream(final int columnIndex, final Reader reader) throws SQLException {
         try {
-            resultSet.updateNCharacterStream(columnIndex, reader);
+            openResultSet().updateNCharacterStream(columnIndex, reader);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1772,7 +1849,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateNCharacterStream(final int columnIndex, final Reader reader, final long length)
             throws SQLException {
         try {
-            resultSet.updateNCharacterStream(columnIndex, reader, length);
+            openResultSet().updateNCharacterStream(columnIndex, reader, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1781,7 +1858,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNCharacterStream(final String columnLabel, final Reader reader) throws SQLException {
         try {
-            resultSet.updateNCharacterStream(columnLabel, reader);
+            openResultSet().updateNCharacterStream(columnLabel, reader);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1791,7 +1868,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateNCharacterStream(final String columnLabel, final Reader reader, final long length)
             throws SQLException {
         try {
-            resultSet.updateNCharacterStream(columnLabel, reader, length);
+            openResultSet().updateNCharacterStream(columnLabel, reader, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1800,7 +1877,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNClob(final int columnIndex, final NClob value) throws SQLException {
         try {
-            resultSet.updateNClob(columnIndex, value);
+            openResultSet().updateNClob(columnIndex, value);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1809,7 +1886,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNClob(final int columnIndex, final Reader reader) throws SQLException {
         try {
-            resultSet.updateNClob(columnIndex, reader);
+            openResultSet().updateNClob(columnIndex, reader);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1818,7 +1895,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNClob(final int columnIndex, final Reader reader, final long length) throws SQLException {
         try {
-            resultSet.updateNClob(columnIndex, reader, length);
+            openResultSet().updateNClob(columnIndex, reader, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1827,7 +1904,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNClob(final String columnLabel, final NClob value) throws SQLException {
         try {
-            resultSet.updateNClob(columnLabel, value);
+            openResultSet().updateNClob(columnLabel, value);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1836,7 +1913,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNClob(final String columnLabel, final Reader reader) throws SQLException {
         try {
-            resultSet.updateNClob(columnLabel, reader);
+            openResultSet().updateNClob(columnLabel, reader);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1845,7 +1922,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNClob(final String columnLabel, final Reader reader, final long length) throws SQLException {
         try {
-            resultSet.updateNClob(columnLabel, reader, length);
+            openResultSet().updateNClob(columnLabel, reader, length);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1854,7 +1931,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNString(final int columnIndex, final String value) throws SQLException {
         try {
-            resultSet.updateNString(columnIndex, value);
+            openResultSet().updateNString(columnIndex, value);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1863,7 +1940,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNString(final String columnLabel, final String value) throws SQLException {
         try {
-            resultSet.updateNString(columnLabel, value);
+            openResultSet().updateNString(columnLabel, value);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1872,7 +1949,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNull(final int columnIndex) throws SQLException {
         try {
-            resultSet.updateNull(columnIndex);
+            openResultSet().updateNull(columnIndex);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1881,7 +1958,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateNull(final String columnName) throws SQLException {
         try {
-            resultSet.updateNull(columnName);
+            openResultSet().updateNull(columnName);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1890,16 +1967,16 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateObject(final int columnIndex, final Object x) throws SQLException {
         try {
-            resultSet.updateObject(columnIndex, x);
+            openResultSet().updateObject(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
     }
 
     @Override
-    public void updateObject(final int columnIndex, final Object x, final int scale) throws SQLException {
+    public void updateObject(final int columnIndex, final Object x, final int scaleOrLength) throws SQLException {
         try {
-            resultSet.updateObject(columnIndex, x);
+            openResultSet().updateObject(columnIndex, x, scaleOrLength);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1911,7 +1988,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateObject(final int columnIndex, final Object x, final SQLType targetSqlType) throws SQLException {
         try {
-            resultSet.updateObject(columnIndex, x, targetSqlType);
+            openResultSet().updateObject(columnIndex, x, targetSqlType);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1923,7 +2000,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateObject(final int columnIndex, final Object x, final SQLType targetSqlType, final int scaleOrLength) throws SQLException {
         try {
-            resultSet.updateObject(columnIndex, x, targetSqlType, scaleOrLength);
+            openResultSet().updateObject(columnIndex, x, targetSqlType, scaleOrLength);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1932,16 +2009,16 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateObject(final String columnName, final Object x) throws SQLException {
         try {
-            resultSet.updateObject(columnName, x);
+            openResultSet().updateObject(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
     }
 
     @Override
-    public void updateObject(final String columnName, final Object x, final int scale) throws SQLException {
+    public void updateObject(final String columnName, final Object x, final int scaleOrLength) throws SQLException {
         try {
-            resultSet.updateObject(columnName, x);
+            openResultSet().updateObject(columnName, x, scaleOrLength);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1953,7 +2030,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateObject(final String columnLabel, final Object x, final SQLType targetSqlType) throws SQLException {
         try {
-            resultSet.updateObject(columnLabel, x, targetSqlType);
+            openResultSet().updateObject(columnLabel, x, targetSqlType);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1966,7 +2043,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     public void updateObject(final String columnLabel, final Object x, final SQLType targetSqlType, final int scaleOrLength)
             throws SQLException {
         try {
-            resultSet.updateObject(columnLabel, x, targetSqlType, scaleOrLength);
+            openResultSet().updateObject(columnLabel, x, targetSqlType, scaleOrLength);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1975,7 +2052,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateRef(final int columnIndex, final Ref x) throws SQLException {
         try {
-            resultSet.updateRef(columnIndex, x);
+            openResultSet().updateRef(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1984,7 +2061,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateRef(final String columnName, final Ref x) throws SQLException {
         try {
-            resultSet.updateRef(columnName, x);
+            openResultSet().updateRef(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -1993,7 +2070,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateRow() throws SQLException {
         try {
-            resultSet.updateRow();
+            openResultSetForWrite().updateRow();
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2002,7 +2079,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateRowId(final int columnIndex, final RowId value) throws SQLException {
         try {
-            resultSet.updateRowId(columnIndex, value);
+            openResultSet().updateRowId(columnIndex, value);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2011,7 +2088,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateRowId(final String columnLabel, final RowId value) throws SQLException {
         try {
-            resultSet.updateRowId(columnLabel, value);
+            openResultSet().updateRowId(columnLabel, value);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2020,7 +2097,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateShort(final int columnIndex, final short x) throws SQLException {
         try {
-            resultSet.updateShort(columnIndex, x);
+            openResultSet().updateShort(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2029,7 +2106,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateShort(final String columnName, final short x) throws SQLException {
         try {
-            resultSet.updateShort(columnName, x);
+            openResultSet().updateShort(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2038,7 +2115,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateSQLXML(final int columnIndex, final SQLXML value) throws SQLException {
         try {
-            resultSet.updateSQLXML(columnIndex, value);
+            openResultSet().updateSQLXML(columnIndex, value);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2047,7 +2124,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateSQLXML(final String columnLabel, final SQLXML value) throws SQLException {
         try {
-            resultSet.updateSQLXML(columnLabel, value);
+            openResultSet().updateSQLXML(columnLabel, value);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2056,7 +2133,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateString(final int columnIndex, final String x) throws SQLException {
         try {
-            resultSet.updateString(columnIndex, x);
+            openResultSet().updateString(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2065,7 +2142,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateString(final String columnName, final String x) throws SQLException {
         try {
-            resultSet.updateString(columnName, x);
+            openResultSet().updateString(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2074,7 +2151,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateTime(final int columnIndex, final Time x) throws SQLException {
         try {
-            resultSet.updateTime(columnIndex, x);
+            openResultSet().updateTime(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2083,7 +2160,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateTime(final String columnName, final Time x) throws SQLException {
         try {
-            resultSet.updateTime(columnName, x);
+            openResultSet().updateTime(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2092,7 +2169,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateTimestamp(final int columnIndex, final Timestamp x) throws SQLException {
         try {
-            resultSet.updateTimestamp(columnIndex, x);
+            openResultSet().updateTimestamp(columnIndex, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2101,7 +2178,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public void updateTimestamp(final String columnName, final Timestamp x) throws SQLException {
         try {
-            resultSet.updateTimestamp(columnName, x);
+            openResultSet().updateTimestamp(columnName, x);
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -2110,7 +2187,7 @@ public final class DelegatingResultSet extends AbandonedTrace implements ResultS
     @Override
     public boolean wasNull() throws SQLException {
         try {
-            return resultSet.wasNull();
+            return openResultSet().wasNull();
         } catch (final SQLException e) {
             handleException(e);
             return false;

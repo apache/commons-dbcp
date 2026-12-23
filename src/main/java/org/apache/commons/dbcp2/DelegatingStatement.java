@@ -16,14 +16,20 @@
  */
 package org.apache.commons.dbcp2;
 
+import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+
+import javax.sql.rowset.CachedRowSet;
+import javax.sql.rowset.RowSetMetaDataImpl;
+import javax.sql.rowset.RowSetProvider;
 
 /**
  * A base delegating implementation of {@link Statement}.
@@ -42,6 +48,11 @@ import java.util.Objects;
  */
 public class DelegatingStatement extends AbandonedTrace implements Statement {
 
+    /** An execute() sequence can start with update counts before producing its first cursor. */
+    private enum ResultSequence {
+        NONE, COUNTS_ONLY, CURSOR_SEEN
+    }
+
     /** Access policy retained after the connection reference is cleared on close. */
     private volatile boolean accessToUnderlyingConnectionAllowed = true;
 
@@ -55,6 +66,30 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     private final Object delegateToken;
 
     private volatile boolean closed;
+
+    /** Whether the driver was asked to close this statement along with its last result. */
+    private volatile boolean closeOnCompletion;
+
+    /** A freshly activated pooled statement has no current results, even if its driver still has them. */
+    private volatile boolean awaitingExecution;
+
+    /** An execute or getMoreResults call reported a cursor that has not yet been wrapped. */
+    private volatile boolean pendingResult;
+
+    /** Current cursor for getMoreResults(CLOSE_CURRENT_RESULT), distinct from any retained results. */
+    private DelegatingResultSet currentResult;
+
+    /** Whether further results are possible and whether a cursor has already been reported. */
+    private volatile ResultSequence resultSequence = ResultSequence.NONE;
+
+    /** Update count read while checking for the end of a result sequence. A driver may allow only one read per result. */
+    private Long currentUpdateCount;
+
+    /** Whether the caller has taken ownership of the last execution's generated keys. */
+    private volatile boolean keysRetrieved;
+
+    /** A cursor or setting that JDBC offers no way to reset on return. */
+    private volatile boolean discardOnReturn;
 
     /**
      * Create a wrapper for the Statement which traces this Statement to the Connection which created it and the code
@@ -133,6 +168,16 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
      * @throws SQLException if the statement or connection is closed, enlistment fails, or the connection has switched delegates.
      */
     final void checkOpenForExecution() throws SQLException {
+        checkExecutionContext();
+        if (!closeOnCompletion || awaitingExecution) {
+            closePreviousResults(true);
+        }
+        currentUpdateCount = null;
+        resultSequence = ResultSequence.NONE;
+    }
+
+    /** Checks the original session and enlists before a statement execution or an updatable cursor write. */
+    final void checkExecutionContext() throws SQLException {
         checkOpen();
         final DelegatingConnection<?> parent = connection;
         if (parent != null) {
@@ -141,8 +186,32 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
             parent.checkOpen();
             // Enlisting the connection can switch it to the transaction's shared delegate.
             checkConnectionDelegate(parent);
+            // SQL executed through any statement can change the session schema.
+            parent.clearCachedSchema();
             parent.setLastUsed();
         }
+    }
+
+    /**
+     * Closes the current and retained results. Only re-execution also retires generated keys.
+     *
+     * @param includeKeys whether to close generated keys.
+     * @return whether a cursor was closed.
+     * @throws SQLException if a cursor cannot be closed.
+     */
+    private boolean closePreviousResults(final boolean includeKeys) throws SQLException {
+        currentResult = null;
+        boolean closedResult = false;
+        for (final AbandonedTrace trace : getTrace()) {
+            if (trace instanceof DelegatingResultSet) {
+                final DelegatingResultSet result = (DelegatingResultSet) trace;
+                if (includeKeys || !result.isGeneratedKeys()) {
+                    result.close(false);
+                    closedResult = true;
+                }
+            }
+        }
+        return closedResult;
     }
 
     @Override
@@ -175,14 +244,17 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
      */
     @Override
     public synchronized void close() throws SQLException {
-        if (isClosed()) {
+        if (closed) {
             return;
         }
+        // ResultSet.close() can call back into this statement when close-on-completion is enabled.
+        closed = true;
         final List<Exception> thrownList = new ArrayList<>();
+        final DelegatingConnection<?> parent = connection;
         try {
-            if (connection != null) {
+            if (parent != null) {
                 accessToUnderlyingConnectionAllowed = isAccessToUnderlyingConnectionAllowed();
-                connection.removeTrace(this);
+                parent.removeTrace(this);
                 connection = null;
             }
 
@@ -193,24 +265,29 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
             final List<AbandonedTrace> traceList = getTrace();
             if (traceList != null) {
                 traceList.forEach(trace -> trace.close(e -> {
-                    if (connection != null) {
+                    if (parent != null) {
                         // Does not rethrow e.
-                        connection.handleExceptionNoThrow(e);
+                        parent.handleExceptionNoThrow(e);
                     }
                     thrownList.add(e);
                 }));
                 clearTrace();
             }
             Utils.close(statement, e -> {
-                if (connection != null) {
+                if (parent != null) {
                     // Does not rethrow e.
-                    connection.handleExceptionNoThrow(e);
+                    parent.handleExceptionNoThrow(e);
                 }
                 thrownList.add(e);
             });
         } finally {
-            closed = true;
             statement = null;
+            currentResult = null;
+            if (thrownList.size() == 1 && thrownList.get(0) instanceof SQLException
+                    && DelegatingPreparedStatement.isInvalidatingException((SQLException) thrownList.get(0))) {
+                // Keep the driver's SQL state and error code for statement and connection listeners.
+                throw (SQLException) thrownList.get(0);
+            }
             if (!thrownList.isEmpty()) {
                 throw new SQLExceptionList(thrownList);
             }
@@ -222,6 +299,7 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
         checkOpen();
         try {
             Jdbc41Bridge.closeOnCompletion(statement);
+            closeOnCompletion = true;
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -231,9 +309,9 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public boolean execute(final String sql) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.execute(sql);
+            return recordExecution(statement.execute(sql));
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return false;
         }
     }
@@ -242,9 +320,9 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public boolean execute(final String sql, final int autoGeneratedKeys) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.execute(sql, autoGeneratedKeys);
+            return recordExecution(statement.execute(sql, autoGeneratedKeys));
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return false;
         }
     }
@@ -253,9 +331,9 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public boolean execute(final String sql, final int[] columnIndexes) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.execute(sql, columnIndexes);
+            return recordExecution(statement.execute(sql, columnIndexes));
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return false;
         }
     }
@@ -264,9 +342,9 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public boolean execute(final String sql, final String[] columnNames) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.execute(sql, columnNames);
+            return recordExecution(statement.execute(sql, columnNames));
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return false;
         }
     }
@@ -275,9 +353,11 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public int[] executeBatch() throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeBatch();
+            final int[] counts = statement.executeBatch();
+            executionCompleted(false);
+            return counts;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             throw new AssertionError();
         }
     }
@@ -289,9 +369,11 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public long[] executeLargeBatch() throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeLargeBatch();
+            final long[] counts = statement.executeLargeBatch();
+            executionCompleted(false);
+            return counts;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return null;
         }
     }
@@ -303,9 +385,11 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public long executeLargeUpdate(final String sql) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeLargeUpdate(sql);
+            final long count = statement.executeLargeUpdate(sql);
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
     }
@@ -317,9 +401,11 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public long executeLargeUpdate(final String sql, final int autoGeneratedKeys) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeLargeUpdate(sql, autoGeneratedKeys);
+            final long count = statement.executeLargeUpdate(sql, autoGeneratedKeys);
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
     }
@@ -331,9 +417,11 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public long executeLargeUpdate(final String sql, final int[] columnIndexes) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeLargeUpdate(sql, columnIndexes);
+            final long count = statement.executeLargeUpdate(sql, columnIndexes);
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
     }
@@ -345,9 +433,11 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public long executeLargeUpdate(final String sql, final String[] columnNames) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeLargeUpdate(sql, columnNames);
+            final long count = statement.executeLargeUpdate(sql, columnNames);
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
     }
@@ -355,11 +445,28 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     @SuppressWarnings("resource") // Caller is responsible for closing the resource.
     @Override
     public ResultSet executeQuery(final String sql) throws SQLException {
+        return executeQueryInternal(statement, delegate -> delegate.executeQuery(sql));
+    }
+
+    /** Runs a query and releases its result if cleanup prevents handing it to the caller. */
+    final <S extends Statement> ResultSet executeQueryInternal(final S delegate, final Utils.CheckedFunction<S, ResultSet, SQLException> query)
+            throws SQLException {
         checkOpenForExecution();
         try {
-            return DelegatingResultSet.wrapResultSet(this, statement.executeQuery(sql));
+            final ResultSet rows = query.apply(delegate);
+            try {
+                executionCompleted(false);
+                return wrapCurrentResult(rows);
+            } catch (final SQLException | RuntimeException e) {
+                Utils.close(rows, failure -> {
+                    if (failure != e) {
+                        e.addSuppressed(failure);
+                    }
+                });
+                throw e;
+            }
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             throw new AssertionError();
         }
     }
@@ -368,9 +475,11 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public int executeUpdate(final String sql) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeUpdate(sql);
+            final int count = statement.executeUpdate(sql);
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
     }
@@ -379,9 +488,11 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public int executeUpdate(final String sql, final int autoGeneratedKeys) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeUpdate(sql, autoGeneratedKeys);
+            final int count = statement.executeUpdate(sql, autoGeneratedKeys);
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
     }
@@ -390,9 +501,11 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public int executeUpdate(final String sql, final int[] columnIndexes) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeUpdate(sql, columnIndexes);
+            final int count = statement.executeUpdate(sql, columnIndexes);
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
     }
@@ -401,11 +514,81 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public int executeUpdate(final String sql, final String[] columnNames) throws SQLException {
         checkOpenForExecution();
         try {
-            return statement.executeUpdate(sql, columnNames);
+            final int count = statement.executeUpdate(sql, columnNames);
+            executionCompleted(false);
+            return count;
         } catch (final SQLException e) {
-            handleException(e);
+            handleExecutionException(e);
             return 0;
         }
+    }
+
+    /** Tests whether a failed batch still completed commands that could have generated keys. */
+    private static boolean hasBatchResults(final SQLException failure) {
+        if (failure instanceof BatchUpdateException) {
+            final long[] counts = ((BatchUpdateException) failure).getLargeUpdateCounts();
+            if (counts != null) {
+                for (final long count : counts) {
+                    if (count != EXECUTE_FAILED) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Retires the previous execution even when the driver fails, preserving the original failure and any partial batch results. */
+    final void handleExecutionException(final SQLException failure) throws SQLException {
+        final boolean retire = closeOnCompletion && !awaitingExecution && (pendingResult || !getTrace().isEmpty());
+        final boolean partialBatch = hasBatchResults(failure);
+        pendingResult = false;
+        if (partialBatch) {
+            awaitingExecution = false;
+            keysRetrieved = false;
+        }
+        try {
+            handleException(failure);
+        } finally {
+            if (retire) {
+                try {
+                    closePreviousResults(true);
+                    if (!partialBatch) {
+                        closeIfCompleted();
+                    }
+                } catch (final SQLException cleanup) {
+                    if (cleanup != failure) {
+                        failure.addSuppressed(cleanup);
+                    }
+                }
+            }
+        }
+    }
+
+    /** Records a possibly multi-result execution for both plain and prepared statements. */
+    final boolean recordExecution(final boolean hasResult) throws SQLException {
+        resultSequence = hasResult ? ResultSequence.CURSOR_SEEN : ResultSequence.COUNTS_ONLY;
+        executionCompleted(hasResult);
+        return hasResult;
+    }
+
+    /** Wraps the current cursor so it can be distinguished from retained results and generated keys. */
+    private ResultSet wrapCurrentResult(final ResultSet result) {
+        currentResult = (DelegatingResultSet) DelegatingResultSet.wrapResultSet(this, result);
+        pendingResult = false;
+        return currentResult;
+    }
+
+    /** Makes results visible after a successful execution and tracks any cursor still owned only by the driver. */
+    final void executionCompleted(final boolean hasResult) throws SQLException {
+        // Let the driver implicitly retire its cursor first. Explicitly closing it before execution can trigger
+        // the driver's closeOnCompletion and close the very statement we are about to execute.
+        if (closeOnCompletion && !awaitingExecution) {
+            closePreviousResults(true);
+        }
+        awaitingExecution = false;
+        pendingResult = hasResult;
+        keysRetrieved = false;
     }
 
     @Override
@@ -489,7 +672,20 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public ResultSet getGeneratedKeys() throws SQLException {
         checkOpen();
         try {
-            return DelegatingResultSet.wrapResultSet(this, statement.getGeneratedKeys());
+            // Before execution some drivers expose old keys or return a shared, already closed cursor.
+            final ResultSet keys;
+            if (awaitingExecution) {
+                final CachedRowSet empty = RowSetProvider.newFactory().createCachedRowSet();
+                empty.setMetaData(new RowSetMetaDataImpl());
+                empty.setType(ResultSet.TYPE_FORWARD_ONLY);
+                empty.setConcurrency(ResultSet.CONCUR_READ_ONLY);
+                empty.clearWarnings();
+                keys = empty;
+            } else {
+                keys = statement.getGeneratedKeys();
+            }
+            keysRetrieved = true;
+            return DelegatingResultSet.wrapGeneratedKeys(this, keys, awaitingExecution);
         } catch (final SQLException e) {
             handleException(e);
             throw new AssertionError();
@@ -552,7 +748,10 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public long getLargeUpdateCount() throws SQLException {
         checkOpen();
         try {
-            return statement.getLargeUpdateCount();
+            if (currentUpdateCount != null) {
+                return currentUpdateCount;
+            }
+            return awaitingExecution ? -1 : statement.getLargeUpdateCount();
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -583,24 +782,80 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
 
     @Override
     public boolean getMoreResults() throws SQLException {
+        return advanceResults(CLOSE_CURRENT_RESULT, true);
+    }
+
+    @Override
+    public boolean getMoreResults(final int current) throws SQLException {
+        return advanceResults(current, false);
+    }
+
+    /** Moves to the next result without making the previous borrower's results visible. */
+    private boolean advanceResults(final int current, final boolean useDefault) throws SQLException {
         checkOpen();
+        if (current != CLOSE_CURRENT_RESULT && current != KEEP_CURRENT_RESULT && current != CLOSE_ALL_RESULTS) {
+            throw new SQLException("Invalid result disposition " + current);
+        }
         try {
-            return statement.getMoreResults();
+            if (current != CLOSE_CURRENT_RESULT && !statement.getConnection().getMetaData().supportsMultipleOpenResults()) {
+                throw new SQLFeatureNotSupportedException("Driver does not support multiple open results");
+            }
+            if (awaitingExecution) {
+                return false;
+            }
+            // JDBC ignores the disposition while the current result is an update count. At the end of the
+            // sequence CLOSE_ALL_RESULTS can still release cursors retained by KEEP_CURRENT_RESULT.
+            final boolean closeAll = current == CLOSE_ALL_RESULTS && (currentUpdateCount == null || currentUpdateCount == -1);
+            boolean hadCursor = resultSequence == ResultSequence.CURSOR_SEEN || currentResult != null
+                    || resultSequence == ResultSequence.COUNTS_ONLY && keysRetrieved;
+            final boolean more = useDefault ? statement.getMoreResults() : statement.getMoreResults(current);
+            currentUpdateCount = null;
+            if (current == KEEP_CURRENT_RESULT && pendingResult) {
+                // The caller kept an unwrapped cursor, so close the physical statement on return.
+                discardOnReturn = true;
+            }
+            if (closeAll) {
+                hadCursor |= closePreviousResults(false);
+            } else if (current == CLOSE_CURRENT_RESULT && currentResult != null) {
+                currentResult.close(false);
+            }
+            currentResult = null;
+            pendingResult = more;
+            if (more) {
+                resultSequence = ResultSequence.CURSOR_SEEN;
+            } else if (hadCursor && (closeOnCompletion || !getTrace().isEmpty())) {
+                // A retained cursor can outlive one or more counts. Read each count only once for the caller.
+                if (closeOnCompletion && statement.isClosed() || readUpdateCount() == -1) {
+                    resultSequence = ResultSequence.NONE;
+                    closeIfCompleted();
+                } else {
+                    resultSequence = ResultSequence.CURSOR_SEEN;
+                }
+            } else if (closeOnCompletion && resultSequence == ResultSequence.COUNTS_ONLY && readUpdateCount() == -1) {
+                // No dependent cursor has been opened. Completion must not close an update-only statement.
+                resultSequence = ResultSequence.NONE;
+            }
+            return more;
         } catch (final SQLException e) {
             handleException(e);
             return false;
         }
     }
 
-    @Override
-    public boolean getMoreResults(final int current) throws SQLException {
-        checkOpen();
+    /** Saves the full count for either public getter, including through nested statement wrappers. */
+    private long readUpdateCount() throws SQLException {
         try {
-            return statement.getMoreResults(current);
+            currentUpdateCount = statement.getLargeUpdateCount();
+            return currentUpdateCount;
         } catch (final SQLException e) {
-            handleException(e);
-            return false;
+            if (!Utils.isFeatureNotSupported(e)) {
+                throw e;
+            }
+        } catch (final UnsupportedOperationException | AbstractMethodError ignored) {
+            // Fall back to the JDBC 4.1 count.
         }
+        currentUpdateCount = (long) statement.getUpdateCount();
+        return currentUpdateCount;
     }
 
     @Override
@@ -619,7 +874,10 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public ResultSet getResultSet() throws SQLException {
         checkOpen();
         try {
-            return DelegatingResultSet.wrapResultSet(this, statement.getResultSet());
+            if (awaitingExecution) {
+                return null;
+            }
+            return wrapCurrentResult(statement.getResultSet());
         } catch (final SQLException e) {
             handleException(e);
             throw new AssertionError();
@@ -663,7 +921,10 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public int getUpdateCount() throws SQLException {
         checkOpen();
         try {
-            return statement.getUpdateCount();
+            if (currentUpdateCount != null) {
+                return currentUpdateCount.intValue();
+            }
+            return awaitingExecution ? -1 : statement.getUpdateCount();
         } catch (final SQLException e) {
             handleException(e);
             return 0;
@@ -713,7 +974,61 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
      */
     @Override
     public boolean isClosed() throws SQLException {
+        final Statement delegate = statement;
+        if (closeOnCompletion && !closed && delegate != null) {
+            try {
+                if (delegate.isClosed()) {
+                    close();
+                }
+            } catch (final SQLException e) {
+                handleException(e);
+            }
+        }
         return closed;
+    }
+
+    /** Detaches a cursor closed by the caller before checking the remaining results. */
+    final void resultClosed(final DelegatingResultSet result) throws SQLException {
+        if (currentResult == result) {
+            currentResult = null;
+        }
+        try {
+            closeIfCompleted();
+        } catch (final SQLException e) {
+            handleException(e);
+        }
+    }
+
+    /** Releases the logical handle and pool slot after the last dependent result closes, even if the driver leaves the statement open. */
+    private void closeIfCompleted() throws SQLException {
+        if (!closeOnCompletion || closed || pendingResult || !getTrace().isEmpty()) {
+            return;
+        }
+        // An empty trace cannot establish that an execute() sequence has no further cursors or counts.
+        if (resultSequence == ResultSequence.NONE || statement.isClosed() || !statement.getConnection().getMetaData().supportsMultipleResultSets()) {
+            close();
+        }
+    }
+
+    /** Tests for an unclaimed cursor or state that cannot be reliably reset on the driver. */
+    final boolean mustDiscard(final Object key) {
+        final boolean pendingKeys = !awaitingExecution && !keysRetrieved && key instanceof PStmtKey && ((PStmtKey) key).requestsGeneratedKeys();
+        // Destroy outstanding statements during physical shutdown. They cannot be returned to the closed pool.
+        return discardOnReturn || pendingResult || closeOnCompletion || pendingKeys || connection != null && connection.isClosedInternal();
+    }
+
+    /**
+     * Drops results that belong to the previous execution or delegate.
+     *
+     * @param awaitingExecution whether to hide the driver's results until the first execution.
+     */
+    final void resetResults(final boolean awaitingExecution) {
+        currentResult = null;
+        currentUpdateCount = null;
+        resultSequence = ResultSequence.NONE;
+        this.awaitingExecution = awaitingExecution;
+        pendingResult = false;
+        keysRetrieved = false;
     }
 
     /**
@@ -729,7 +1044,7 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
     public boolean isCloseOnCompletion() throws SQLException {
         checkOpen();
         try {
-            return Jdbc41Bridge.isCloseOnCompletion(statement);
+            return closeOnCompletion || Jdbc41Bridge.isCloseOnCompletion(statement);
         } catch (final SQLException e) {
             handleException(e);
             return false;
@@ -787,6 +1102,7 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
         checkOpen();
         try {
             statement.setCursorName(name);
+            discardOnReturn = true;
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -799,7 +1115,22 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
      *            my delegate.
      */
     public void setDelegate(final Statement statement) {
-        this.statement = statement;
+        if (this.statement != statement) {
+            resetDelegateState();
+            this.statement = statement;
+        }
+    }
+
+    /** Drops execution and completion state that belonged to a replaced driver statement. */
+    final void resetDelegateState() {
+        resetResults(false);
+        closeOnCompletion = false;
+        discardOnReturn = false;
+    }
+
+    /** Prevents reuse when an original driver setting cannot be determined. */
+    final void discardOnReturn() {
+        discardOnReturn = true;
     }
 
     @Override
@@ -807,6 +1138,7 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
         checkOpen();
         try {
             statement.setEscapeProcessing(enable);
+            discardOnReturn = true;
         } catch (final SQLException e) {
             handleException(e);
         }
@@ -872,6 +1204,9 @@ public class DelegatingStatement extends AbandonedTrace implements Statement {
         checkOpen();
         try {
             statement.setPoolable(poolable);
+            if (!poolable) {
+                discardOnReturn = true;
+            }
         } catch (final SQLException e) {
             handleException(e);
         }

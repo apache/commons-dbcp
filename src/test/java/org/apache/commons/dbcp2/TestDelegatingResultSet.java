@@ -20,17 +20,18 @@ package org.apache.commons.dbcp2;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -187,8 +188,6 @@ public class TestDelegatingResultSet {
         verify(rs, times(1)).getBigDecimal(1);
     }
 
-    // FIXME: this appears to be a bug
-    @Disabled
     @Test
     void testGetBigDecimalIntegerInteger() throws Exception {
         try {
@@ -207,8 +206,6 @@ public class TestDelegatingResultSet {
         verify(rs, times(1)).getBigDecimal("foo");
     }
 
-    // FIXME: this appears to be a bug
-    @Disabled
     @Test
     void testGetBigDecimalStringInteger() throws Exception {
         try {
@@ -1609,8 +1606,6 @@ public class TestDelegatingResultSet {
         verify(rs, times(1)).updateObject(1, System.err);
     }
 
-    // FIXME: this appears to be a bug
-    @Disabled
     @Test
     void testUpdateObjectIntegerObjectInteger() throws Exception {
         try {
@@ -1647,8 +1642,6 @@ public class TestDelegatingResultSet {
         verify(rs, times(1)).updateObject("foo", System.err);
     }
 
-    // FIXME this appears to be a bug
-    @Disabled
     @Test
     void testUpdateObjectStringObjectInteger() throws Exception {
         try {
@@ -1831,5 +1824,17 @@ public class TestDelegatingResultSet {
         assertTrue(delegate.isWrapperFor(DelegatingResultSet.class));
         assertTrue(delegate.isWrapperFor(rs.getClass()));
         assertFalse(delegate.isWrapperFor(String.class));
+    }
+
+    @Test
+    void testGetStatementAfterClose() throws SQLException {
+        delegate.close();
+        assertThrows(SQLException.class, delegate::getStatement);
+    }
+
+    @Test
+    void testGetStatementAfterImplicitClose() throws SQLException {
+        when(rs.isClosed()).thenReturn(true);
+        assertThrows(SQLException.class, delegate::getStatement);
     }
 }

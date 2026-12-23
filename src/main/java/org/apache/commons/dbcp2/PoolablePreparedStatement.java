@@ -81,17 +81,8 @@ public class PoolablePreparedStatement<K> extends DelegatingPreparedStatement {
      * Return me to my pool.
      */
     @Override
-    public void close() throws SQLException {
-        // calling close twice should have no effect
-        if (!isClosed()) {
-            try {
-                pool.returnObject(key, this);
-            } catch (final SQLException | RuntimeException e) {
-                throw e;
-            } catch (final Exception e) {
-                throw new SQLException("Cannot close preparedstatement (return to pool failed)", e);
-            }
-        }
+    public synchronized void close() throws SQLException {
+        returnToPool(pool, key, this);
     }
 
     /**

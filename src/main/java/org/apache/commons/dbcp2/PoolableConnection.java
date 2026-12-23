@@ -147,7 +147,7 @@ public class PoolableConnection extends DelegatingConnection<Connection> impleme
     public PoolableConnection(final Connection conn, final ObjectPool<PoolableConnection> pool,
             final ObjectName jmxObjectName, final Collection<String> disconnectSqlCodes,
             final Collection<String> disconnectionIgnoreSqlCodes, final boolean fastFailValidation) {
-        super(conn);
+        super(conn, true);
         this.pool = pool;
         this.jmxObjectName = ObjectNameWrapper.wrap(jmxObjectName);
         this.disconnectionSqlCodes = disconnectSqlCodes;
@@ -280,7 +280,7 @@ public class PoolableConnection extends DelegatingConnection<Connection> impleme
             return true;
         }
 
-        if (getDelegateInternal().isClosed()) {
+        if (super.isClosed()) {
             // Something has gone wrong. The underlying connection has been
             // closed without the connection being returned to the pool. Return
             // it now.
@@ -384,6 +384,7 @@ public class PoolableConnection extends DelegatingConnection<Connection> impleme
     @Override
     protected void passivate() throws SQLException {
         super.passivate();
+        clearClientInfo();
         setClosedInternal(true);
         if (getDelegateInternal() instanceof PoolingConnection) {
             ((PoolingConnection) getDelegateInternal()).connectionReturnedToPool();

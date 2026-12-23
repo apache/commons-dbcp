@@ -92,26 +92,8 @@ public class PoolableCallableStatement extends DelegatingCallableStatement {
      * If {@link #isClosed()} returns true, this is a no-op.
      */
     @Override
-    public void close() throws SQLException {
-        // calling close twice should have no effect
-        if (!isClosed()) {
-            try {
-                if (batchFailed) {
-                    // Some drivers accept clearBatch() even after the server has invalidated the statement.
-                    try {
-                        closeTracedResources();
-                    } finally {
-                        pool.invalidateObject(key, this);
-                    }
-                } else {
-                    pool.returnObject(key, this);
-                }
-            } catch (final SQLException | RuntimeException e) {
-                throw e;
-            } catch (final Exception e) {
-                throw new SQLException("Cannot close CallableStatement (return to pool failed)", e);
-            }
-        }
+    public synchronized void close() throws SQLException {
+        returnToPool(pool, key, this);
     }
 
     @Override
@@ -120,6 +102,11 @@ public class PoolableCallableStatement extends DelegatingCallableStatement {
             batchFailed = true;
         }
         super.handleException(e);
+    }
+
+    @Override
+    boolean isInvalid() {
+        return batchFailed || super.isInvalid();
     }
 
     /**

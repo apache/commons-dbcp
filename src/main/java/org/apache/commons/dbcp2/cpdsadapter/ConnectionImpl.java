@@ -43,6 +43,21 @@ final class ConnectionImpl extends DelegatingConnection<Connection> {
 
     private final boolean accessToUnderlyingConnectionAllowed;
 
+    /** A listener can reenter close while this handle is releasing its statements. */
+    private volatile boolean closing;
+
+    /** Invalidating a connection stops new work immediately. Its children still need to be released exactly once. */
+    private volatile boolean released;
+
+    /** Auto-commit mode of the physical session at checkout. */
+    private final boolean initialAutoCommit;
+
+    /** Original read-only mode, saved only when changed. */
+    private Boolean initialReadOnly;
+
+    /** Original isolation level, saved only when changed. */
+    private Integer initialIsolation;
+
     /** The object that instantiated this object */
     private final PooledConnectionImpl pooledConnection;
 
@@ -54,11 +69,14 @@ final class ConnectionImpl extends DelegatingConnection<Connection> {
      * @param connection
      *            The JDBC 1.x Connection to wrap.
      * @param accessToUnderlyingConnectionAllowed
-     *            if true, then access is allowed to the underlying connection
+     *            if true, then access is allowed to the underlying connection.
+     * @throws SQLException if reading the physical connection's initial state fails.
      */
     ConnectionImpl(final PooledConnectionImpl pooledConnection, final Connection connection,
-            final boolean accessToUnderlyingConnectionAllowed) {
-        super(connection);
+            final boolean accessToUnderlyingConnectionAllowed) throws SQLException {
+        super(connection, true);
+        initialAutoCommit = connection.getAutoCommit();
+        captureSchema();
         this.pooledConnection = pooledConnection;
         this.accessToUnderlyingConnectionAllowed = accessToUnderlyingConnectionAllowed;
     }
@@ -79,14 +97,107 @@ final class ConnectionImpl extends DelegatingConnection<Connection> {
      */
     @Override
     public synchronized void close() throws SQLException {
-        if (!isClosedInternal()) {
+        close(true);
+    }
+
+    /** Revokes this handle for a pool manager without returning the physical connection to the idle pool. */
+    synchronized void closeForReplacement() throws SQLException {
+        if (closing) {
+            throw new SQLException("Previous connection is still releasing its resources.");
+        }
+        close(false);
+    }
+
+    /** Closes a logical handle and resets the session before notifying the pool of an application close. */
+    private void close(final boolean notifyPool) throws SQLException {
+        if (!released && !closing) {
+            closing = true;
+            setClosedInternal(true);
             try {
                 passivate();
             } finally {
-                setClosedInternal(true);
-                pooledConnection.notifyListeners();
+                try {
+                    resetConnection();
+                } catch (final SQLException e) {
+                    pooledConnection.notifyConnectionError(e);
+                    throw e;
+                } catch (final RuntimeException e) {
+                    pooledConnection.notifyConnectionError(new SQLException("Failed to reset pooled connection", e));
+                    throw e;
+                } finally {
+                    released = true;
+                    closing = false;
+                }
+                if (notifyPool) {
+                    pooledConnection.notifyListeners();
+                }
             }
         }
+    }
+
+    @Override
+    protected void handleException(final SQLException e) throws SQLException {
+        throw handleExceptionNoThrow(e);
+    }
+
+    @Override
+    protected <T extends Throwable> T handleExceptionNoThrow(final T e) {
+        if ((closing || !isClosedInternal()) && e instanceof SQLException && isDisconnectionException((SQLException) e)) {
+            setClosedInternal(true);
+            pooledConnection.notifyConnectionError((SQLException) e);
+        }
+        return e;
+    }
+
+    /** Tests whether this handle has finished releasing the session for another borrower. */
+    boolean isReleased() {
+        return released;
+    }
+
+    @Override
+    protected void onStatementEvent(final PreparedStatement statement, final SQLException exception) {
+        pooledConnection.notifyStatementListeners(statement, exception);
+    }
+
+    /** Ends local work before changing auto-commit, which could otherwise implicitly commit it. */
+    private void resetConnection() throws SQLException {
+        // A pool manager can destroy the connection before its last handle closes.
+        if (!pooledConnection.isReusable()) {
+            return;
+        }
+        final Connection physical = getDelegateInternal();
+        final boolean autoCommit = physical.getAutoCommit();
+        if (!autoCommit) {
+            physical.rollback();
+        }
+        if (initialAutoCommit != autoCommit) {
+            physical.setAutoCommit(initialAutoCommit);
+        }
+        if (initialReadOnly != null && initialReadOnly != physical.isReadOnly()) {
+            physical.setReadOnly(initialReadOnly);
+        }
+        if (initialIsolation != null && initialIsolation != physical.getTransactionIsolation()) {
+            physical.setTransactionIsolation(initialIsolation);
+        }
+        restoreSchema();
+        clearClientInfo();
+        physical.clearWarnings();
+    }
+
+    @Override
+    public void setReadOnly(final boolean readOnly) throws SQLException {
+        if (initialReadOnly == null) {
+            initialReadOnly = isReadOnly();
+        }
+        super.setReadOnly(readOnly);
+    }
+
+    @Override
+    public void setTransactionIsolation(final int level) throws SQLException {
+        if (initialIsolation == null) {
+            initialIsolation = getTransactionIsolation();
+        }
+        super.setTransactionIsolation(level);
     }
 
     /**

@@ -22,10 +22,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
-import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
@@ -50,10 +48,8 @@ class AbstractConnectionFactory {
      */
     protected final Map<PooledConnection, PooledConnectionAndInfo> pcMap = new ConcurrentHashMap<>();
 
-    /**
-     * Map of PooledConnections for which close events are ignored. Connections are muted when they are being validated.
-     */
-    protected final Set<PooledConnection> validatingSet = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    /** A validation in progress maps to true if the driver has signaled a fatal error during the check. */
+    protected final Map<PooledConnection, Boolean> validationErrors = new ConcurrentHashMap<>();
     protected final String validationQuery;
     protected final Duration validationQueryTimeoutDuration;
 
@@ -116,47 +112,33 @@ class AbstractConnectionFactory {
         } catch (final Exception e) {
             return false;
         }
-        boolean valid = false;
         final PooledConnection pooledConn = pooledObject.getObject().getPooledConnection();
-        Connection conn = null;
-        // logical Connection from the PooledConnection must be closed
-        // before another one can be requested and closing it will
-        // generate an event. Keep track so we know not to return
-        // the PooledConnection
-        validatingSet.add(pooledConn);
-        try {
-            final int timeoutSeconds = toSeconds(validationQueryTimeoutDuration);
+        final int timeoutSeconds = toSeconds(validationQueryTimeoutDuration);
+        boolean valid;
+        // The pool owns destruction during validation. Record fatal events even if the driver does not throw.
+        validationErrors.put(pooledConn, Boolean.FALSE);
+        try (Connection conn = pooledConn.getConnection()) {
             if (validationQuery == null) {
-                try {
-                    conn = pooledConn.getConnection();
-                    valid = conn.isValid(timeoutSeconds);
-                } catch (final SQLException e) {
-                    valid = false;
-                }
+                valid = conn.isValid(timeoutSeconds);
             } else {
-                Statement stmt = null;
-                ResultSet rset = null;
-                try {
-                    conn = pooledConn.getConnection();
-                    stmt = conn.createStatement();
+                try (Statement stmt = conn.createStatement()) {
                     if (timeoutSeconds > 0) {
                         stmt.setQueryTimeout(timeoutSeconds);
                     }
-                    rset = stmt.executeQuery(validationQuery);
-                    valid = rset.next(); // NOPMD - CheckResultSet: the result determines the returned connection validity.
-                    if (rollbackAfterValidation) {
-                        conn.rollback();
+                    try (ResultSet rset = stmt.executeQuery(validationQuery)) {
+                        valid = rset.next(); // NOPMD - CheckResultSet: the result determines the returned connection validity.
+                        if (rollbackAfterValidation) {
+                            conn.rollback();
+                        }
                     }
-                } catch (final Exception e) {
-                    valid = false;
-                } finally {
-                    Utils.closeQuietly((AutoCloseable) rset);
-                    Utils.closeQuietly((AutoCloseable) stmt);
                 }
             }
+        } catch (final SQLException | RuntimeException e) {
+            valid = false;
         } finally {
-            Utils.closeQuietly((AutoCloseable) conn);
-            validatingSet.remove(pooledConn);
+            if (Boolean.TRUE.equals(validationErrors.remove(pooledConn))) {
+                valid = false;
+            }
         }
         return valid;
     }

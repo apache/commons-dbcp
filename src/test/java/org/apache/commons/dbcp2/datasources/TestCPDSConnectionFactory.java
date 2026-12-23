@@ -29,12 +29,15 @@ import java.time.Duration;
 
 import javax.sql.PooledConnection;
 
+import org.apache.commons.dbcp2.DelegatingConnection;
 import org.apache.commons.dbcp2.cpdsadapter.DriverAdapterCPDS;
+import org.apache.commons.pool2.impl.DefaultPooledObject;
 import org.apache.commons.pool2.impl.GenericObjectPool;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  */
@@ -200,4 +203,35 @@ public class TestCPDSConnectionFactory {
         }
     }
 
+    /** A successful validation query cannot make a failed connection reset safe to reuse. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testValidationCloseFailure(final boolean throwsException) throws Exception {
+        final CPDSConnectionFactory factory = new CPDSConnectionFactory(cpds, null, Duration.ZERO, false, "userName",
+                "password".toCharArray(), Duration.ofMillis(-1), () -> null);
+        final PooledConnectionProxy pooled = new PooledConnectionProxy(cpds.getPooledConnection()) {
+            @Override
+            public Connection getConnection() throws SQLException {
+                return new DelegatingConnection<Connection>(super.getConnection()) {
+                    @Override
+                    public void close() throws SQLException {
+                        super.close();
+                        throwConnectionError();
+                        if (throwsException) {
+                            throw new SQLException("Reset failed");
+                        }
+                    }
+                };
+            }
+        };
+        pooled.addConnectionEventListener(factory);
+        try {
+            assertFalse(factory.validateObject(new DefaultPooledObject<>(new PooledConnectionAndInfo(pooled, null))));
+            assertFalse(factory.validationErrors.containsKey(pooled));
+            assertTrue(pooled.getListeners().contains(factory));
+        } finally {
+            pooled.removeConnectionEventListener(factory);
+            pooled.close();
+        }
+    }
 }

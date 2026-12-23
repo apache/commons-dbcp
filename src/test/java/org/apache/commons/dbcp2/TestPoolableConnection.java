@@ -32,6 +32,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -39,6 +40,7 @@ import java.sql.SQLTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.stream.Stream;
 
 import javax.management.OperationsException;
@@ -49,8 +51,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 
 /**
@@ -70,6 +74,23 @@ public class TestPoolableConnection {
             return resultSet;
         });
         return statement;
+    }
+
+    /**
+     * Reports the driver's rule for storing unquoted identifiers.
+     */
+    private static DatabaseMetaData identifierMetadata(final boolean upper) {
+        return new TesterDatabaseMetaData() {
+            @Override
+            public boolean storesLowerCaseIdentifiers() {
+                return !upper;
+            }
+
+            @Override
+            public boolean storesUpperCaseIdentifiers() {
+                return upper;
+            }
+        };
     }
 
     private static Stream<Duration> nonPositiveValidationTimeouts() {
@@ -115,6 +136,86 @@ public class TestPoolableConnection {
     @AfterEach
     public void tearDown() {
         pool.close();
+    }
+
+    /**
+     * A driver can report an unquoted configured name in its canonical case.
+     */
+    @ParameterizedTest
+    @CsvSource({"false, false, true", "false, true, false", "true, false, false", "true, true, true"})
+    void testNormalizedDefaultNames(final boolean manual, final boolean pooling, final boolean upper) throws Exception {
+        final ConnectionFactory connections = () -> new TesterConnection("user", null) {
+            {
+                autoCommit = !manual;
+            }
+
+            @Override
+            public DatabaseMetaData getMetaData() {
+                return identifierMetadata(upper);
+            }
+
+            @Override
+            public void setCatalog(final String name) throws SQLException {
+                super.setCatalog(upper ? name.toUpperCase(Locale.ROOT) : name.toLowerCase(Locale.ROOT));
+            }
+
+            @Override
+            public void setSchema(final String name) throws SQLException {
+                super.setSchema(upper ? name.toUpperCase(Locale.ROOT) : name.toLowerCase(Locale.ROOT));
+            }
+        };
+        final PoolableConnectionFactory factory = new PoolableConnectionFactory(connections, null);
+        factory.setDefaultCatalog("Main");
+        factory.setDefaultSchema("App");
+        factory.setPoolStatements(pooling);
+        factory.setAutoCommitOnReturn(!manual);
+        try (GenericObjectPool<PoolableConnection> connectionsPool = new GenericObjectPool<>(factory)) {
+            factory.setPool(connectionsPool);
+            for (int i = 0; i < 2; i++) {
+                try (Connection session = connectionsPool.borrowObject()) {
+                    assertEquals(upper ? "MAIN" : "main", session.getCatalog());
+                    assertEquals(upper ? "APP" : "app", session.getSchema());
+                    session.setCatalog("OTHER");
+                    session.setSchema("DIFFERENT");
+                }
+                assertEquals(1, connectionsPool.getNumIdle());
+            }
+            assertEquals(1, connectionsPool.getCreatedCount());
+        }
+    }
+
+    /**
+     * Names read directly from the session must match exactly, even when unquoted names are normally folded to upper case.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCapturedSchemaCase(final boolean pooling) throws Exception {
+        final ConnectionFactory connections = () -> new TesterConnection("user", null) {
+            {
+                schema = "App";
+            }
+
+            @Override
+            public DatabaseMetaData getMetaData() {
+                return identifierMetadata(true);
+            }
+
+            @Override
+            public void setSchema(final String name) throws SQLException {
+                super.setSchema(name.toUpperCase(Locale.ROOT));
+            }
+        };
+        final PoolableConnectionFactory factory = new PoolableConnectionFactory(connections, null);
+        factory.setPoolStatements(pooling);
+        try (GenericObjectPool<PoolableConnection> connectionsPool = new GenericObjectPool<>(factory)) {
+            factory.setPool(connectionsPool);
+            try (Connection session = connectionsPool.borrowObject()) {
+                assertEquals("App", session.getSchema());
+                session.setSchema("APP");
+            }
+            assertEquals(1, connectionsPool.getDestroyedCount());
+            assertEquals(0, connectionsPool.getNumActive());
+        }
     }
 
     @Test
@@ -379,6 +480,7 @@ public class TestPoolableConnection {
         final PoolableConnection conn = new PoolableConnection(nativeConnection, null, null);
         try {
             conn.validate("SELECT 1", timeout);
+            verify(statement, never()).getQueryTimeout();
             verify(statement, never()).setQueryTimeout(anyInt());
             verify(statement).executeQuery();
         } finally {

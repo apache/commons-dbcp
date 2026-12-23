@@ -98,7 +98,7 @@ final class CPDSConnectionFactory extends AbstractConnectionFactory
         final PooledConnection pc = (PooledConnection) event.getSource();
         // if this event occurred because we were validating, ignore it
         // otherwise return the connection to the pool.
-        if (!validatingSet.contains(pc)) {
+        if (!validationErrors.containsKey(pc)) {
             final PooledConnectionAndInfo pci = pcMap.get(pc);
             if (pci == null) {
                 throw new IllegalStateException(NO_KEY_MESSAGE);
@@ -125,6 +125,10 @@ final class CPDSConnectionFactory extends AbstractConnectionFactory
     @Override
     public void connectionErrorOccurred(final ConnectionEvent event) {
         final PooledConnection pc = (PooledConnection) event.getSource();
+        // The pool destroys failed validation candidates itself. Do not invalidate the same object twice.
+        if (validationErrors.replace(pc, Boolean.TRUE) != null) {
+            return;
+        }
         if (event.getSQLException() != null) {
             System.err.println("CLOSING DOWN CONNECTION DUE TO INTERNAL ERROR (" + event.getSQLException() + ")");
         }
@@ -265,7 +269,7 @@ final class CPDSConnectionFactory extends AbstractConnectionFactory
         builder.append(", maxConnDuration=");
         builder.append(maxConnDuration);
         builder.append(", validatingSet=");
-        builder.append(validatingSet);
+        builder.append(validationErrors.keySet());
         builder.append(", pcMap=");
         builder.append(pcMap);
         builder.append("]");

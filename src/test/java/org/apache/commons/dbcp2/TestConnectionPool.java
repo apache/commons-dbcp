@@ -239,6 +239,7 @@ public abstract class TestConnectionPool {
         assertSame(conn, statement.getConnection(),
                 "statement.getConnection() should return the exact same connection instance that was used to create the statement");
 
+        assertTrue(statement instanceof PreparedStatement ? ((PreparedStatement) statement).execute() : statement.execute("select * from dual"));
         final ResultSet resultSet = statement.getResultSet();
         assertFalse(isClosed(resultSet));
         assertSame(statement, resultSet.getStatement(),
@@ -263,7 +264,9 @@ public abstract class TestConnectionPool {
                     "resultSet.getStatement() should return the exact same statement instance that was used to create the result set");
         }
 
-        resultSet.getStatement().getConnection().close();
+        // Re-execution has closed the first cursor. Follow the back pointer on the most recent open result.
+        assertThrows(SQLException.class, resultSet::getStatement);
+        (preparedResultSet != null ? preparedResultSet : executeResultSet).getStatement().getConnection().close();
         assertTrue(conn.isClosed());
         assertTrue(isClosed(statement));
         assertTrue(isClosed(resultSet));
@@ -761,6 +764,7 @@ public abstract class TestConnectionPool {
             assertNotNull(conn);
             try (PreparedStatement stmt = conn.prepareStatement("test")) {
                 assertNotNull(stmt);
+                assertTrue(stmt.execute());
                 final ResultSet rset = stmt.getResultSet();
                 assertNotNull(rset);
                 // forget to close the resultset: rset.close();
