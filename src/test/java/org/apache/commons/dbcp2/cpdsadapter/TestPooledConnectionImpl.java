@@ -469,6 +469,37 @@ class TestPooledConnectionImpl {
         }
     }
 
+    /** Preserves the initial read-only mode when a logical handle changes it several times. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testReadOnlyReset(final boolean initial) throws SQLException {
+        final PooledConnectionImpl pooled = new PooledConnectionImpl(new DelegatingConnection<Connection>(TestDatabase.H2.connect()) {
+            private boolean readOnly = initial;
+
+            @Override
+            public boolean isReadOnly() {
+                return readOnly;
+            }
+
+            @Override
+            public void setReadOnly(final boolean value) {
+                readOnly = value;
+            }
+        });
+        try {
+            try (Connection first = pooled.getConnection()) {
+                first.setReadOnly(!initial);
+                first.setReadOnly(!initial);
+                assertEquals(!initial, first.isReadOnly());
+            }
+            try (Connection next = pooled.getConnection()) {
+                assertEquals(initial, next.isReadOnly());
+            }
+        } finally {
+            pooled.close();
+        }
+    }
+
     /** Pool return must restore factory properties and skip reset after a rejected single write. */
     @ParameterizedTest
     @CsvSource({"false, single", "true, single", "false, bulk", "true, bulk", "false, reject", "true, reject", "false, mixed", "true, mixed"})

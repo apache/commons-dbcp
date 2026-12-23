@@ -186,6 +186,33 @@ public class TestPoolingConnection {
         }
     }
 
+    /**
+     * Physical shutdown must close outstanding handles without looking up temporary keys in a closed statement pool.
+     */
+    @Test
+    void testShutdownWithManualStatements() throws SQLException {
+        try (Connection physical = TestDatabase.H2.connect();
+                PoolingConnection session = new PoolingConnection(physical);
+                GenericKeyedObjectPool<PStmtKey, DelegatingPreparedStatement> pool = new GenericKeyedObjectPool<PStmtKey, DelegatingPreparedStatement>(session) {
+                    @Override
+                    public int getNumIdle(final PStmtKey key) {
+                        assertFalse(isClosed(), "Statement pool already closed");
+                        return super.getNumIdle(key);
+                    }
+                }) {
+            physical.setAutoCommit(false);
+            session.setStatementPool(pool);
+            session.prepareStatement("SELECT 1").close();
+            try (PreparedStatement active = session.prepareStatement("SELECT 2")) {
+                session.close();
+                assertTrue(active.isClosed());
+                assertTrue(pool.isClosed());
+                assertTrue(physical.isClosed());
+                assertEquals(2, pool.getDestroyedCount());
+            }
+        }
+    }
+
     @Test
     void testPrepareCall() throws Exception {
         final String sql = "select 'a' from dual";

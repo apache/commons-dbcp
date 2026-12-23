@@ -39,6 +39,7 @@ import javax.sql.PooledConnection;
 
 import org.apache.commons.dbcp2.cpdsadapter.DriverAdapterCPDS;
 import org.apache.commons.dbcp2.datasources.SharedPoolDataSource;
+import org.apache.commons.pool2.impl.GenericObjectPool;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.Parameter;
 import org.junit.jupiter.params.ParameterizedClass;
@@ -360,6 +361,8 @@ class TestPooledStatementState {
                     assertTrue(rows.isClosed());
                 }
                 assertTrue(first.isClosed());
+                assertThrows(SQLException.class, first::getUpdateCount);
+                assertThrows(SQLException.class, first::getLargeUpdateCount);
                 try (PreparedStatement next = connection.prepareStatement(sql)) {
                     assertFalse(next.isClosed());
                 }
@@ -569,6 +572,65 @@ class TestPooledStatementState {
             assertTrue(rows.isClosed());
             assertThrows(SQLException.class, rows::next);
             assertTrue(statement.isClosed());
+        }
+    }
+
+    /**
+     * A driver can resolve an unqualified table at preparation time, before the first execution.
+     */
+    @ParameterizedTest
+    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+    void testDefaultSchemaBeforeManualPreparation(final boolean pooling, final boolean callable) throws Exception {
+        try (Connection physical = database.connect(); Statement setup = physical.createStatement()) {
+            createSchemas(setup);
+            physical.setAutoCommit(false);
+            final PoolableConnectionFactory factory = new PoolableConnectionFactory(() -> physical, null);
+            factory.setDefaultSchema("OTHER");
+            factory.setAutoCommitOnReturn(false);
+            factory.setPoolStatements(pooling);
+            try (GenericObjectPool<PoolableConnection> pool = new GenericObjectPool<>(factory)) {
+                factory.setPool(pool);
+                final String sql = "SELECT marker FROM sample";
+                for (int i = 0; i < 2; i++) {
+                    try (Connection session = pool.borrowObject();
+                            PreparedStatement query = callable ? session.prepareCall(sql) : session.prepareStatement(sql);
+                            ResultSet rows = query.executeQuery()) {
+                        assertTrue(rows.next());
+                        assertEquals(2, rows.getInt(1));
+                        assertEquals("OTHER", session.getSchema());
+                    }
+                }
+                assertEquals(1, pool.getCreatedCount());
+            }
+        }
+    }
+
+    /** Manual-commit sessions must still restore schema changes made through SQL or the JDBC setter. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testManualCommitSchemaReset(final boolean useSql) throws SQLException {
+        try (BasicDataSource pool = createPool()) {
+            pool.setDefaultAutoCommit(false);
+            pool.setAutoCommitOnReturn(false);
+            try (Connection setup = pool.getConnection(); Statement sql = setup.createStatement()) {
+                createSchemas(sql);
+                setup.commit();
+            }
+            try (Connection first = pool.getConnection()) {
+                if (useSql) {
+                    try (Statement sql = first.createStatement()) {
+                        sql.execute("SET SCHEMA OTHER");
+                    }
+                } else {
+                    first.setSchema("OTHER");
+                }
+                first.commit();
+                assertEquals(2, readMarker(first));
+            }
+            try (Connection second = pool.getConnection()) {
+                assertFalse(second.getAutoCommit());
+                assertEquals(1, readMarker(second));
+            }
         }
     }
 
