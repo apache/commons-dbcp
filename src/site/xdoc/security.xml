@@ -47,6 +47,16 @@
         incomplete, please report them privately to the Apache Security Team. Thank you. 
       </p>
     </section>
+    <section name="Security Model">
+      <p>
+      To understand what security properties Commons DBCP promises, see the general <a href="https://commons.apache.org/security.html">Apache Commons Security</a> security model.
+      Notably, it is unsafe to provide possibly malicious input to Commons libraries unless otherwise specified.
+      This goes for DBCP as well: in particular, the ObjectFactory components may deserialize
+      binary input.
+      It is unsafe to pass untrusted binary data to DBCP ObjectFactories,
+      or to pass DBCP ObjectFactories to code that would pass untrusted binary data to it.
+      </p>
+    </section>
     <section name="Security Vulnerabilities">
       <p>
       None.
